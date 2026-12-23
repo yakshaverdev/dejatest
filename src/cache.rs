@@ -577,7 +577,7 @@ enum LockStep {
 
 /// Convert a process exit code to [`ExitCode`], mapping values outside `0..=255`
 /// to `1` so non-zero failures never silently become `0`.
-#[must_use]
+#[must_use = "propagate the process exit code"]
 pub fn exit_code_from_i32(code: i32) -> ExitCode {
     if code == 0 {
         ExitCode::SUCCESS
@@ -590,7 +590,7 @@ pub fn exit_code_from_i32(code: i32) -> ExitCode {
 
 /// Run [`execute_cached`] and convert any error into a fallible stderr message
 /// and standard POSIX [`ExitCode`].
-#[must_use]
+#[must_use = "propagate the process exit code"]
 pub fn execute_cached_to_exit_code(
     command: &[OsString],
     cwd: &Path,

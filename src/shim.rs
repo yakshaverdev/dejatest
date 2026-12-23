@@ -52,7 +52,7 @@ pub fn detect_shimmed_tool(argv0: Option<&OsStr>) -> Option<String> {
 }
 
 /// Dispatch an invocation that arrived through a shim symlink (e.g. `mix test`).
-#[must_use]
+#[must_use = "propagate the process exit code"]
 pub fn dispatch(tool: &str, argv0: Option<&OsStr>, args: &[OsString]) -> ExitCode {
     let cwd = match env::current_dir() {
         Ok(cwd) => cwd,
@@ -150,7 +150,7 @@ pub fn dispatch(tool: &str, argv0: Option<&OsStr>, args: &[OsString]) -> ExitCod
 }
 
 /// Handle `dejatest shim <install|uninstall|path|status>`.
-#[must_use]
+#[must_use = "propagate the process exit code"]
 pub fn handle_action(action: &ShimAction) -> ExitCode {
     let dir = match shim_dir() {
         Ok(dir) => dir,
