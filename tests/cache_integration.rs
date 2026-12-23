@@ -1,0 +1,379 @@
+#![cfg(unix)]
+
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+const GIT_ENV_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+];
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("dejatest-int-{label}-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Ensures spawned test children are always killed and reaped on panic.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn take_stderr(&mut self) -> std::process::ChildStderr {
+        self.0
+            .as_mut()
+            .expect("child active")
+            .stderr
+            .take()
+            .expect("stderr piped")
+    }
+
+    fn wait_with_output(mut self) -> Output {
+        self.0
+            .take()
+            .expect("child active")
+            .wait_with_output()
+            .unwrap()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+fn dejatest_bin() -> &'static str {
+    env!("CARGO_BIN_EXE_dejatest")
+}
+
+fn apply_isolated_git_env(cmd: &mut Command) {
+    for var in GIT_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("LC_ALL", "C")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir());
+}
+
+fn run_git(dir: &Path, args: &[&str]) {
+    let mut cmd = Command::new("git");
+    apply_isolated_git_env(&mut cmd);
+    let out = cmd
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_AUTHOR_NAME", "Test")
+        .env("GIT_AUTHOR_EMAIL", "test@example.com")
+        .env("GIT_COMMITTER_NAME", "Test")
+        .env("GIT_COMMITTER_EMAIL", "test@example.com")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+fn spawn_dejatest(cwd: &Path, args: &[&str]) -> ChildGuard {
+    let mut cmd = Command::new(dejatest_bin());
+    apply_isolated_git_env(&mut cmd);
+    let child = cmd
+        .env_remove("DEJATEST_ACTIVE")
+        .args(args)
+        .current_dir(cwd)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    ChildGuard::new(child)
+}
+
+fn run_dejatest(cwd: &Path, args: &[&str]) -> Output {
+    spawn_dejatest(cwd, args).wait_with_output()
+}
+
+fn wait_for_file(path: &Path) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !path.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(path.exists(), "timed out waiting for {}", path.display());
+}
+
+fn line_count(path: &Path) -> usize {
+    fs::read_to_string(path).map_or(0, |s| s.lines().count())
+}
+
+fn init_repo(root: &Path) -> PathBuf {
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    fs::write(repo.join("app.txt"), "v1\n").unwrap();
+    run_git(&repo, &["add", "app.txt"]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+    repo
+}
+
+#[test]
+fn cache_cli_lifecycle() {
+    let tmp = TempDir::new("lifecycle");
+    let repo = init_repo(&tmp.0);
+    let counter = tmp.0.join("count.log");
+    let script = format!(
+        "echo x >> '{}'; printf 'val:%s\\n' \"$(cat app.txt)\"; printf 'err-line\\n' >&2",
+        counter.display()
+    );
+
+    // 1. Miss runs command with zero extra noise on stderr.
+    let miss = run_dejatest(&repo, &["--", "sh", "-c", &script]);
+    assert_eq!(miss.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&miss.stdout), "val:v1\n");
+    assert_eq!(String::from_utf8_lossy(&miss.stderr), "err-line\n");
+    assert_eq!(line_count(&counter), 1);
+
+    // 2. Repeat run hits cache: replays stdout + stderr + quiet header, skips execution.
+    let hit = run_dejatest(&repo, &["--", "sh", "-c", &script]);
+    assert_eq!(hit.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&hit.stdout), "val:v1\n");
+    let hit_err = String::from_utf8_lossy(&hit.stderr);
+    assert!(
+        hit_err.contains("dejatest: cached (tree "),
+        "stderr={hit_err:?}"
+    );
+    assert!(hit_err.contains("exit 0)"), "stderr={hit_err:?}");
+    assert!(hit_err.ends_with("err-line\n"), "stderr={hit_err:?}");
+    assert_eq!(line_count(&counter), 1);
+
+    // 3. Tracked edit and untracked file miss; reverting hits original entry.
+    fs::write(repo.join("app.txt"), "v2\n").unwrap();
+    let edited = run_dejatest(&repo, &["--", "sh", "-c", &script]);
+    assert_eq!(String::from_utf8_lossy(&edited.stdout), "val:v2\n");
+    assert_eq!(line_count(&counter), 2);
+
+    fs::write(repo.join("extra.txt"), "untracked\n").unwrap();
+    assert_eq!(
+        run_dejatest(&repo, &["--", "sh", "-c", &script])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(line_count(&counter), 3);
+
+    fs::remove_file(repo.join("extra.txt")).unwrap();
+    fs::write(repo.join("app.txt"), "v1\n").unwrap();
+    let reverted = run_dejatest(&repo, &["--", "sh", "-c", &script]);
+    assert_eq!(String::from_utf8_lossy(&reverted.stdout), "val:v1\n");
+    assert!(String::from_utf8_lossy(&reverted.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(&counter), 3);
+
+    // 4. Failures cache with --fresh hint; --fresh reruns and replaces stored entry.
+    let fail_flag = tmp.0.join("should_fail");
+    fs::write(&fail_flag, "1").unwrap();
+    let flaky_script = format!(
+        "echo x >> '{}'; if [ -f '{}' ]; then echo boom >&2; exit 7; else echo ok; fi",
+        counter.display(),
+        fail_flag.display()
+    );
+    assert_eq!(
+        run_dejatest(&repo, &["--", "sh", "-c", &flaky_script])
+            .status
+            .code(),
+        Some(7)
+    );
+    assert_eq!(line_count(&counter), 4);
+
+    let cached_fail = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
+    assert_eq!(cached_fail.status.code(), Some(7));
+    let cached_fail_err = String::from_utf8_lossy(&cached_fail.stderr);
+    assert!(cached_fail_err.contains("rerun with --fresh"));
+    assert!(cached_fail_err.contains("boom\n"));
+    assert_eq!(line_count(&counter), 4);
+
+    fs::remove_file(&fail_flag).unwrap();
+    let refreshed = run_dejatest(&repo, &["--fresh", "--", "sh", "-c", &flaky_script]);
+    assert_eq!(refreshed.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&refreshed.stdout), "ok\n");
+    assert_eq!(line_count(&counter), 5);
+
+    let after_fresh = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
+    assert_eq!(after_fresh.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&after_fresh.stdout), "ok\n");
+    assert!(String::from_utf8_lossy(&after_fresh.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(&counter), 5);
+
+    assert_dirty_and_fallback(&tmp.0, &repo, &counter, &script);
+}
+
+fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_script: &str) {
+    // Mid-run mutation is never stored, and dirty --fresh invalidates prior cached pass.
+    let dirty_flag = root.join("make_dirty");
+    let dirty_script = format!(
+        "echo x >> '{}'; if [ -f '{}' ]; then echo d > gen.txt; echo dirty; else echo clean; fi",
+        counter.display(),
+        dirty_flag.display()
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&run_dejatest(repo, &["--", "sh", "-c", &dirty_script]).stdout),
+        "clean\n"
+    );
+    assert_eq!(line_count(counter), 6);
+
+    fs::write(&dirty_flag, "1").unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(
+            &run_dejatest(repo, &["--fresh", "--", "sh", "-c", &dirty_script]).stdout
+        ),
+        "dirty\n"
+    );
+    fs::remove_file(repo.join("gen.txt")).unwrap();
+    fs::remove_file(&dirty_flag).unwrap();
+
+    let after_dirty = run_dejatest(repo, &["--", "sh", "-c", &dirty_script]);
+    assert!(!String::from_utf8_lossy(&after_dirty.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(counter), 8);
+
+    // Nested invocation bypasses cache/locking (executes primed inner command again).
+    let nested = run_dejatest(
+        repo,
+        &["--", dejatest_bin(), "--", "sh", "-c", cached_script],
+    );
+    assert_eq!(nested.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&nested.stdout), "val:v1\n");
+    assert_eq!(
+        line_count(counter),
+        9,
+        "nested dejatest must bypass cache and execute inner command"
+    );
+
+    // Non-git directory runs uncached cleanly and preserves exit code.
+    let outside = run_dejatest(root, &["--", "sh", "-c", "echo bare; exit 5"]);
+    assert_eq!(outside.status.code(), Some(5));
+    assert_eq!(String::from_utf8_lossy(&outside.stdout), "bare\n");
+    assert!(String::from_utf8_lossy(&outside.stderr).contains("running uncached"));
+}
+
+#[test]
+fn worktree_sharing_and_concurrent_locking() {
+    let tmp = TempDir::new("worktree");
+    let repo = init_repo(&tmp.0);
+    let wt = tmp.0.join("wt");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "wt-branch",
+            wt.to_str().unwrap(),
+        ],
+    );
+
+    // 1. Concurrent identical runs across main repo and linked worktree execute once.
+    //    Loop is bounded (<=5s) so a lock regression fails fast instead of hanging CI.
+    let counter = tmp.0.join("concurrent.log");
+    let started = tmp.0.join("started");
+    let release = tmp.0.join("release");
+    let script = format!(
+        "echo x >> '{}'; touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done; echo shared:$(cat app.txt)",
+        counter.display(),
+        started.display(),
+        release.display()
+    );
+
+    let leader = spawn_dejatest(&repo, &["--", "sh", "-c", &script]);
+    wait_for_file(&started);
+
+    let mut first_waiter = spawn_dejatest(&wt, &["--", "sh", "-c", &script]);
+    let second_waiter = spawn_dejatest(&wt, &["--", "sh", "-c", &script]);
+
+    let mut first_stderr = BufReader::new(first_waiter.take_stderr());
+    let mut notice = String::new();
+    first_stderr.read_line(&mut notice).unwrap();
+    assert!(
+        notice.contains("dejatest: waiting for in-progress run"),
+        "expected lock wait notice, got {notice:?}"
+    );
+    fs::write(&release, "go").unwrap();
+
+    let leader_out = leader.wait_with_output();
+    assert_eq!(leader_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&leader_out.stdout), "shared:v1\n");
+
+    let first_out = first_waiter.wait_with_output();
+    let mut rest_err = String::new();
+    std::io::Read::read_to_string(&mut first_stderr, &mut rest_err).unwrap();
+    assert_eq!(first_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&first_out.stdout), "shared:v1\n");
+    assert!(rest_err.contains("dejatest: cached"), "stderr={rest_err:?}");
+
+    let second_out = second_waiter.wait_with_output();
+    assert_eq!(second_out.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&second_out.stdout), "shared:v1\n");
+    assert!(String::from_utf8_lossy(&second_out.stderr).contains("dejatest: cached"));
+    assert_eq!(
+        line_count(&counter),
+        1,
+        "concurrent identical runs must execute once"
+    );
+
+    // 2. If a waiter's worktree changes while waiting on the lock, it recomputes
+    //    its key and runs against the new code instead of replaying stale output.
+    let started_b = tmp.0.join("started_b");
+    let release_b = tmp.0.join("release_b");
+    let script_b = format!(
+        "touch '{}'; i=0; while [ ! -f '{}' ] && [ $i -lt 250 ]; do sleep 0.02; i=$((i+1)); done; echo seen:$(cat app.txt)",
+        started_b.display(),
+        release_b.display()
+    );
+
+    let hold = spawn_dejatest(&repo, &["--", "sh", "-c", &script_b]);
+    wait_for_file(&started_b);
+
+    let mut blocked = spawn_dejatest(&wt, &["--", "sh", "-c", &script_b]);
+    let mut blocked_stderr = BufReader::new(blocked.take_stderr());
+    let mut wait_line = String::new();
+    blocked_stderr.read_line(&mut wait_line).unwrap();
+    assert!(wait_line.contains("dejatest: waiting for in-progress run"));
+
+    fs::write(wt.join("app.txt"), "v2-during-wait\n").unwrap();
+    fs::write(&release_b, "go").unwrap();
+
+    let hold_out = hold.wait_with_output();
+    let blocked_out = blocked.wait_with_output();
+    assert_eq!(String::from_utf8_lossy(&hold_out.stdout), "seen:v1\n");
+    assert_eq!(
+        String::from_utf8_lossy(&blocked_out.stdout),
+        "seen:v2-during-wait\n",
+        "waiter must recompute key after wait instead of replaying stale v1"
+    );
+}

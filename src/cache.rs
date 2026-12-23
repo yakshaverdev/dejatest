@@ -373,10 +373,9 @@ impl CacheStore {
             .truncate(false)
             .open(self.locks_dir().join("prune.lock"))?;
 
-        // Only one process prunes at a time; concurrent writers skip pruning.
-        if prune_lock.try_lock().is_err() {
-            return Ok(());
-        }
+        // Serialize pruning across processes; pruning is brief (metadata scan),
+        // so blocking avoids skipped prunes under concurrent stores or forks.
+        prune_lock.lock()?;
 
         self.sweep_stale_tmp_files();
 
