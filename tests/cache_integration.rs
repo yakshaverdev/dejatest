@@ -279,6 +279,21 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     assert_eq!(outside.status.code(), Some(5));
     assert_eq!(String::from_utf8_lossy(&outside.stdout), "bare\n");
     assert!(String::from_utf8_lossy(&outside.stderr).contains("running uncached"));
+
+    // `dejatest stats` summarizes recorded hits, misses, dirty, and fresh runs.
+    let stats = run_dejatest(repo, &["stats"]);
+    assert_eq!(stats.status.code(), Some(0));
+    let stats_out = String::from_utf8_lossy(&stats.stdout);
+    assert!(
+        stats_out.contains("Runs:       13 (4 hits, 9 misses"),
+        "stats={stats_out}"
+    );
+    assert!(stats_out.contains("1 dirty"), "stats={stats_out}");
+    assert!(stats_out.contains("1 fresh"), "stats={stats_out}");
+
+    // `dejatest stats` outside a git repo exits non-zero cleanly.
+    let stats_outside = run_dejatest(root, &["stats"]);
+    assert_ne!(stats_outside.status.code(), Some(0));
 }
 
 #[test]

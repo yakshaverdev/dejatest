@@ -131,6 +131,56 @@ impl Drop for TempIndexDirGuard {
 }
 
 impl GitRepo {
+    /// Discover the shared git common directory for `cwd` (works even in bare
+    /// or sparse repositories, for read-only commands like `dejatest stats`).
+    pub fn discover_common_dir(cwd: &Path) -> Result<PathBuf, GitError> {
+        let abs_cwd = if cwd.is_absolute() {
+            cwd.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map_err(|source| GitError::Io {
+                    context: "failed to determine current directory",
+                    source,
+                })?
+                .join(cwd)
+        };
+
+        let mut cmd = Command::new("git");
+        for var in GIT_REPO_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        let output = cmd
+            .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
+            .current_dir(&abs_cwd)
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .output()
+            .map_err(|source| GitError::Spawn {
+                command: "git rev-parse",
+                source,
+            })?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if stderr.contains("not a git repository") {
+                return Err(GitError::NotAGitRepo);
+            }
+            return Err(GitError::CommandFailed {
+                command: "git rev-parse",
+                stderr: stderr.into_owned(),
+            });
+        }
+
+        let lines = split_git_lines(&output.stdout);
+        if lines.len() != 1 || lines[0].is_empty() {
+            return Err(GitError::InvalidOutput {
+                command: "git rev-parse",
+                detail: format!("expected 1 line, got {}", lines.len()),
+            });
+        }
+        bytes_to_path(lines[0])
+    }
+
     pub fn discover(cwd: &Path) -> Result<Self, GitError> {
         let abs_cwd = if cwd.is_absolute() {
             cwd.to_path_buf()

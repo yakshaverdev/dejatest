@@ -15,6 +15,7 @@ use crate::key::{
     CacheKey, CacheKeyInput, ProgramIdentity, collect_default_env, resolve_program_for_key,
 };
 use crate::runner::{ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError, run_command};
+use crate::stats::{EventLog, RunEvent};
 
 const ENTRY_MAGIC: &[u8; 4] = b"DJT1";
 const HEADER_PREFIX_LEN: usize = 8; // 4-byte magic + 4-byte metadata length
@@ -469,6 +470,7 @@ pub fn execute_cached(
 
     let env_snapshot = collect_default_env();
     let store = CacheStore::for_common_dir(&repo.common_dir);
+    let event_log = EventLog::for_common_dir(&repo.common_dir);
 
     let compute_state = || -> Result<(TreeHash, CacheKey), String> {
         let tree = repo.tree_hash().map_err(|e| e.to_string())?;
@@ -489,7 +491,7 @@ pub fn execute_cached(
 
     let (mut tree_before, mut key) = match compute_state() {
         Ok(pair) => pair,
-        Err(err) => return run_uncached(command, cwd, Some(&err)),
+        Err(err) => return run_uncached_logged(&event_log, command, cwd, Some(&err)),
     };
 
     let mut held_lock: Option<File> = None;
@@ -497,13 +499,15 @@ pub fn execute_cached(
     for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
         // Fast path: serve existing entry without touching the lock.
         if !fresh && let Some(entry) = store.load(&key) {
-            return replay_hit(&entry);
+            return replay_and_log(&event_log, command, &entry);
         }
 
         // Serialize concurrent identical misses via advisory stripe lock.
         let (mut lock, waited) = match store.acquire_lock(&key, &tree_before, io::stderr()) {
             Ok(pair) => pair,
-            Err(err) => return run_uncached(command, cwd, Some(&err.to_string())),
+            Err(err) => {
+                return run_uncached_logged(&event_log, command, cwd, Some(&err.to_string()));
+            }
         };
 
         if waited {
@@ -513,7 +517,7 @@ pub fn execute_cached(
                 Ok(pair) => pair,
                 Err(err) => {
                     drop(lock);
-                    return run_uncached(command, cwd, Some(&err));
+                    return run_uncached_logged(&event_log, command, cwd, Some(&err));
                 }
             };
             if key_now != key {
@@ -521,7 +525,7 @@ pub fn execute_cached(
                 tree_before = tree_now;
                 key = key_now;
                 if attempt + 1 == MAX_KEY_RECOMPUTE_ATTEMPTS {
-                    return run_uncached(command, cwd, None);
+                    return run_uncached_logged(&event_log, command, cwd, None);
                 }
                 continue;
             }
@@ -529,7 +533,8 @@ pub fn execute_cached(
 
         // Re-check after acquiring the lock: another agent may have just stored it.
         if !fresh && let Some(entry) = store.load(&key) {
-            return replay_hit(&entry);
+            drop(lock);
+            return replay_and_log(&event_log, command, &entry);
         }
 
         // If the previous holder of this exact key marked it uncacheable
@@ -538,7 +543,7 @@ pub fn execute_cached(
         // collisions or interrupted holders, keep the lock and lead the run.
         if waited && !fresh && lock_marked_uncacheable(&mut lock, &key) {
             drop(lock);
-            return run_uncached(command, cwd, None);
+            return run_uncached_logged(&event_log, command, cwd, None);
         }
 
         held_lock = Some(lock);
@@ -563,12 +568,46 @@ pub fn execute_cached(
     }
     drop(held_lock);
 
-    Ok(CachedRunReport {
+    let report = CachedRunReport {
         exit_code: res.exit_code,
         outcome,
         duration: res.duration,
         saved: Duration::ZERO,
-    })
+    };
+    record_event(&event_log, command, &report);
+    Ok(report)
+}
+
+fn run_uncached_logged(
+    log: &EventLog,
+    command: &[OsString],
+    cwd: &Path,
+    reason: Option<&str>,
+) -> Result<CachedRunReport, CacheError> {
+    let report = run_uncached(command, cwd, reason)?;
+    record_event(log, command, &report);
+    Ok(report)
+}
+
+fn replay_and_log(
+    log: &EventLog,
+    command: &[OsString],
+    entry: &CacheEntry,
+) -> Result<CachedRunReport, CacheError> {
+    let report = replay_hit(entry)?;
+    record_event(log, command, &report);
+    Ok(report)
+}
+
+fn record_event(log: &EventLog, command: &[OsString], report: &CachedRunReport) {
+    let event = RunEvent::new(
+        report.outcome,
+        command,
+        report.exit_code,
+        report.duration,
+        report.saved,
+    );
+    let _ = log.append(&event);
 }
 
 fn lock_marked_uncacheable(lock: &mut File, key: &CacheKey) -> bool {
