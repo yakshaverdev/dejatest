@@ -1,0 +1,893 @@
+use std::env;
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use crate::git::{GitRepo, TreeHash};
+use crate::key::{
+    CacheKey, CacheKeyInput, ProgramIdentity, collect_default_env, resolve_program_for_key,
+};
+use crate::runner::{ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError, run_command};
+
+const ENTRY_MAGIC: &[u8; 4] = b"DJT1";
+const HEADER_PREFIX_LEN: usize = 8; // 4-byte magic + 4-byte metadata length
+const MAX_META_BYTES: usize = 64 * 1024;
+const MAX_ENTRY_BYTES: u64 =
+    (DEFAULT_MAX_CAPTURE_BYTES + MAX_META_BYTES + HEADER_PREFIX_LEN) as u64;
+const DEFAULT_MAX_ENTRIES: usize = 500;
+const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
+const STALE_TMP_AGE: Duration = Duration::from_secs(3_600);
+const MAX_KEY_RECOMPUTE_ATTEMPTS: usize = 4;
+
+static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct EntryMeta {
+    pub tree_hash: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub created_unix_secs: u64,
+    pub output_len: u64,
+    pub output_sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheEntry {
+    pub meta: EntryMeta,
+    pub output: OutputLog,
+}
+
+impl CacheEntry {
+    #[must_use]
+    pub fn from_run(
+        tree_hash: &TreeHash,
+        exit_code: i32,
+        duration: Duration,
+        output: OutputLog,
+    ) -> Self {
+        let framed = output.as_framed_bytes();
+        let meta = EntryMeta {
+            tree_hash: tree_hash.as_str().to_string(),
+            exit_code,
+            duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
+            created_unix_secs: unix_now_secs(),
+            output_len: u64::try_from(framed.len()).unwrap_or(u64::MAX),
+            output_sha256: sha256_hex(framed),
+        };
+        Self { meta, output }
+    }
+
+    pub fn encode(&self) -> io::Result<Vec<u8>> {
+        let meta_bytes = serde_json::to_vec(&self.meta)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        let meta_len = u32::try_from(meta_bytes.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "metadata exceeds u32"))?;
+        let framed = self.output.as_framed_bytes();
+
+        let mut buf = Vec::with_capacity(HEADER_PREFIX_LEN + meta_bytes.len() + framed.len());
+        buf.extend_from_slice(ENTRY_MAGIC);
+        buf.extend_from_slice(&meta_len.to_le_bytes());
+        buf.extend_from_slice(&meta_bytes);
+        buf.extend_from_slice(framed);
+        Ok(buf)
+    }
+
+    pub fn decode(bytes: &[u8]) -> io::Result<Self> {
+        if bytes.len() < HEADER_PREFIX_LEN || &bytes[..4] != ENTRY_MAGIC {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid cache entry header",
+            ));
+        }
+        let len_bytes: [u8; 4] = bytes[4..8].try_into().expect("4-byte metadata length");
+        let meta_len = u32::from_le_bytes(len_bytes) as usize;
+        if meta_len > MAX_META_BYTES || bytes.len() - HEADER_PREFIX_LEN < meta_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid cache metadata length",
+            ));
+        }
+        let meta_end = HEADER_PREFIX_LEN + meta_len;
+        let meta: EntryMeta = serde_json::from_slice(&bytes[HEADER_PREFIX_LEN..meta_end])
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+        if TreeHash::parse(meta.tree_hash.clone()).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid tree hash in cache metadata",
+            ));
+        }
+
+        let payload = &bytes[meta_end..];
+        let payload_len = u64::try_from(payload.len()).unwrap_or(u64::MAX);
+        if payload_len != meta.output_len || sha256_hex(payload) != meta.output_sha256 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cache output failed integrity check",
+            ));
+        }
+
+        let output = OutputLog::from_framed_bytes(payload.to_vec())?;
+        Ok(Self { meta, output })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunOutcome {
+    Hit,
+    MissStored,
+    FreshStored,
+    DirtyTree,
+    Interrupted,
+    Truncated,
+    Uncached,
+}
+
+#[derive(Debug)]
+pub struct CachedRunReport {
+    pub exit_code: i32,
+    pub outcome: RunOutcome,
+    pub duration: Duration,
+    pub saved: Duration,
+}
+
+#[derive(Debug)]
+pub enum CacheError {
+    Io {
+        context: &'static str,
+        source: io::Error,
+    },
+    Run(RunError),
+}
+
+impl fmt::Display for CacheError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { context, source } => write!(f, "{context}: {source}"),
+            Self::Run(err) => err.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for CacheError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io { source, .. } => Some(source),
+            Self::Run(err) => Some(err),
+        }
+    }
+}
+
+impl From<RunError> for CacheError {
+    fn from(err: RunError) -> Self {
+        Self::Run(err)
+    }
+}
+
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Shared on-disk cache living inside `<git-common-dir>/dejatest/`.
+#[derive(Debug, Clone)]
+pub struct CacheStore {
+    root: PathBuf,
+    max_entries: usize,
+    max_bytes: u64,
+}
+
+impl CacheStore {
+    #[must_use]
+    pub fn for_common_dir(common_dir: &Path) -> Self {
+        Self::with_limits(
+            common_dir.join("dejatest"),
+            DEFAULT_MAX_ENTRIES,
+            DEFAULT_MAX_BYTES,
+        )
+    }
+
+    #[must_use]
+    pub fn with_limits(root: PathBuf, max_entries: usize, max_bytes: u64) -> Self {
+        Self {
+            root,
+            max_entries,
+            max_bytes,
+        }
+    }
+
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    fn entries_dir(&self) -> PathBuf {
+        self.root.join("entries")
+    }
+
+    fn locks_dir(&self) -> PathBuf {
+        self.root.join("locks")
+    }
+
+    fn tmp_dir(&self) -> PathBuf {
+        self.root.join("tmp")
+    }
+
+    fn entry_path(&self, key: &CacheKey) -> PathBuf {
+        self.entries_dir().join(format!("{}.bin", key.as_str()))
+    }
+
+    /// Fixed 256-stripe lock path (`stripe-00.lock`..`stripe-ff.lock`) so lock
+    /// files stay strictly bounded while never unlinking active lock inodes.
+    fn lock_path(&self, key: &CacheKey) -> PathBuf {
+        let stripe = &key.as_str()[..key.as_str().len().min(2)];
+        self.locks_dir().join(format!("stripe-{stripe}.lock"))
+    }
+
+    #[must_use]
+    pub fn load(&self, key: &CacheKey) -> Option<CacheEntry> {
+        let path = self.entry_path(key);
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() > MAX_ENTRY_BYTES {
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
+        let entry = CacheEntry::decode(&bytes).ok()?;
+        // Best-effort touch so eviction behaves as LRU rather than FIFO.
+        let _ = OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .and_then(|f| f.set_modified(SystemTime::now()));
+        Some(entry)
+    }
+
+    pub fn remove(&self, key: &CacheKey) -> io::Result<()> {
+        match fs::remove_file(self.entry_path(key)) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub fn store(&self, key: &CacheKey, entry: &CacheEntry) -> Result<(), CacheError> {
+        let entries_dir = self.entries_dir();
+        let tmp_dir = self.tmp_dir();
+        fs::create_dir_all(&entries_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache entries directory",
+            source,
+        })?;
+        fs::create_dir_all(&tmp_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache tmp directory",
+            source,
+        })?;
+
+        let encoded = entry.encode().map_err(|source| CacheError::Io {
+            context: "failed to encode cache entry",
+            source,
+        })?;
+
+        let (tmp_path, mut tmp_file) = create_unique_tmp_file(&tmp_dir)?;
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+        tmp_file
+            .write_all(&encoded)
+            .map_err(|source| CacheError::Io {
+                context: "failed to write temporary cache entry",
+                source,
+            })?;
+        tmp_file.flush().map_err(|source| CacheError::Io {
+            context: "failed to flush temporary cache entry",
+            source,
+        })?;
+        drop(tmp_file);
+
+        let dest = self.entry_path(key);
+        fs::rename(&tmp_path, &dest).map_err(|source| CacheError::Io {
+            context: "failed to commit cache entry",
+            source,
+        })?;
+        guard.disarm();
+
+        let _ = self.prune(&dest);
+        Ok(())
+    }
+
+    /// Acquire an exclusive advisory lock for `key`'s stripe.
+    ///
+    /// Returns `(lock_file, waited)` where `waited` is true if another process
+    /// held the lock when we tried to acquire it.
+    pub fn acquire_lock(
+        &self,
+        key: &CacheKey,
+        tree: &TreeHash,
+        mut notice_sink: impl Write,
+    ) -> Result<(File, bool), CacheError> {
+        let locks_dir = self.locks_dir();
+        fs::create_dir_all(&locks_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache locks directory",
+            source,
+        })?;
+
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path(key))
+            .map_err(|source| CacheError::Io {
+                context: "failed to open cache lock file",
+                source,
+            })?;
+
+        match lock_file.try_lock() {
+            Ok(()) => Ok((lock_file, false)),
+            Err(TryLockError::WouldBlock) => {
+                let _ = writeln!(
+                    notice_sink,
+                    "dejatest: waiting for in-progress run (tree {})...",
+                    tree.short()
+                );
+                let _ = notice_sink.flush();
+                lock_file.lock().map_err(|source| CacheError::Io {
+                    context: "failed to acquire cache lock",
+                    source,
+                })?;
+                Ok((lock_file, true))
+            }
+            Err(TryLockError::Error(source)) => Err(CacheError::Io {
+                context: "failed to lock cache key",
+                source,
+            }),
+        }
+    }
+
+    fn prune(&self, keep_path: &Path) -> io::Result<()> {
+        fs::create_dir_all(self.locks_dir())?;
+        let prune_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.locks_dir().join("prune.lock"))?;
+
+        // Only one process prunes at a time; concurrent writers skip pruning.
+        if prune_lock.try_lock().is_err() {
+            return Ok(());
+        }
+
+        self.sweep_stale_tmp_files();
+
+        let mut items: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        for entry in fs::read_dir(self.entries_dir())? {
+            let Ok(entry) = entry else { continue };
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("bin") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            items.push((path, len, modified));
+        }
+
+        if items.len() <= self.max_entries && total_bytes <= self.max_bytes {
+            return Ok(());
+        }
+
+        items.sort_by_key(|(_, _, mtime)| *mtime);
+        let mut remaining_count = items.len();
+        for (path, len, observed_mtime) in items {
+            if remaining_count <= self.max_entries && total_bytes <= self.max_bytes {
+                break;
+            }
+            if path == keep_path {
+                continue;
+            }
+            // Skip entries refreshed concurrently after our directory scan.
+            if let Ok(cur_meta) = fs::metadata(&path)
+                && cur_meta.modified().unwrap_or(UNIX_EPOCH) > observed_mtime
+            {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => {
+                    remaining_count = remaining_count.saturating_sub(1);
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    remaining_count = remaining_count.saturating_sub(1);
+                    total_bytes = total_bytes.saturating_sub(len);
+                }
+                Err(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn sweep_stale_tmp_files(&self) {
+        let Ok(entries) = fs::read_dir(self.tmp_dir()) else {
+            return;
+        };
+        let now = SystemTime::now();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            let Ok(modified) = meta.modified() else {
+                continue;
+            };
+            if now.duration_since(modified).unwrap_or(Duration::ZERO) >= STALE_TMP_AGE {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
+}
+
+/// Execute `command` in `cwd` using the repository's shared worktree cache.
+///
+/// Falls back to running `command` directly uncached when already nested inside
+/// a `dejatest` run (`DEJATEST_ACTIVE` set), outside a supported git repo, or
+/// when the cache directory is not writable.
+pub fn execute_cached(
+    command: &[OsString],
+    cwd: &Path,
+    fresh: bool,
+    resolved_override: Option<&ProgramIdentity>,
+) -> Result<CachedRunReport, CacheError> {
+    if env::var_os(ACTIVE_ENV_VAR).is_some() {
+        return run_uncached(command, cwd, None);
+    }
+
+    let repo = match GitRepo::discover(cwd) {
+        Ok(repo) => repo,
+        Err(err) => return run_uncached(command, cwd, Some(&err.to_string())),
+    };
+
+    let env_snapshot = collect_default_env();
+    let store = CacheStore::for_common_dir(&repo.common_dir);
+
+    let compute_state = || -> Result<(TreeHash, CacheKey), String> {
+        let tree = repo.tree_hash().map_err(|e| e.to_string())?;
+        let resolved_program = resolved_override.cloned().or_else(|| {
+            command
+                .first()
+                .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree))
+        });
+        let key = CacheKey::compute(CacheKeyInput {
+            tree_hash: &tree,
+            rel_cwd: &repo.rel_cwd,
+            command,
+            resolved_program: resolved_program.as_ref(),
+            env: env_snapshot.clone(),
+        });
+        Ok((tree, key))
+    };
+
+    let (mut tree_before, mut key) = match compute_state() {
+        Ok(pair) => pair,
+        Err(err) => return run_uncached(command, cwd, Some(&err)),
+    };
+
+    let mut held_lock: Option<File> = None;
+
+    for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
+        // Fast path: serve existing entry without touching the lock.
+        if !fresh && let Some(entry) = store.load(&key) {
+            return replay_hit(&entry);
+        }
+
+        // Serialize concurrent identical misses via advisory stripe lock.
+        let (mut lock, waited) = match store.acquire_lock(&key, &tree_before, io::stderr()) {
+            Ok(pair) => pair,
+            Err(err) => return run_uncached(command, cwd, Some(&err.to_string())),
+        };
+
+        if waited {
+            // Re-hash and re-resolve executable identity after waiting in case
+            // files or symlinks changed while blocked on another agent's run.
+            let (tree_now, key_now) = match compute_state() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(lock);
+                    return run_uncached(command, cwd, Some(&err));
+                }
+            };
+            if key_now != key {
+                drop(lock);
+                tree_before = tree_now;
+                key = key_now;
+                if attempt + 1 == MAX_KEY_RECOMPUTE_ATTEMPTS {
+                    return run_uncached(command, cwd, None);
+                }
+                continue;
+            }
+        }
+
+        // Re-check after acquiring the lock: another agent may have just stored it.
+        if !fresh && let Some(entry) = store.load(&key) {
+            return replay_hit(&entry);
+        }
+
+        // If the previous holder of this exact key marked it uncacheable
+        // (dirty tree or truncated output), drop the lock and run uncached so
+        // parallel agents do not serialize uncacheable suites. For stripe
+        // collisions or interrupted holders, keep the lock and lead the run.
+        if waited && !fresh && lock_marked_uncacheable(&mut lock, &key) {
+            drop(lock);
+            return run_uncached(command, cwd, None);
+        }
+
+        held_lock = Some(lock);
+        break;
+    }
+
+    let res = run_command(command, cwd)?;
+    let outcome = finalize_run_storage(
+        &repo,
+        &store,
+        &key,
+        &tree_before,
+        fresh,
+        res.exit_code,
+        res.duration,
+        res.interrupted,
+        res.output,
+    );
+    if let Some(lock) = held_lock.as_mut() {
+        let uncacheable = matches!(outcome, RunOutcome::DirtyTree | RunOutcome::Truncated);
+        set_lock_uncacheable_marker(lock, uncacheable.then_some(&key));
+    }
+    drop(held_lock);
+
+    Ok(CachedRunReport {
+        exit_code: res.exit_code,
+        outcome,
+        duration: res.duration,
+        saved: Duration::ZERO,
+    })
+}
+
+fn lock_marked_uncacheable(lock: &mut File, key: &CacheKey) -> bool {
+    if lock.seek(SeekFrom::Start(0)).is_err() {
+        return false;
+    }
+    let mut marker = String::new();
+    if lock.read_to_string(&mut marker).is_err() {
+        return false;
+    }
+    marker.trim() == key.as_str()
+}
+
+fn set_lock_uncacheable_marker(lock: &mut File, key: Option<&CacheKey>) {
+    if lock.seek(SeekFrom::Start(0)).is_err() || lock.set_len(0).is_err() {
+        return;
+    }
+    if let Some(key) = key {
+        let _ = writeln!(lock, "{}", key.as_str());
+        let _ = lock.flush();
+    }
+}
+
+fn invalidate_stale_entry(store: &CacheStore, key: &CacheKey) {
+    if let Err(err) = store.remove(key) {
+        let _ = writeln!(
+            io::stderr(),
+            "dejatest: warning: failed to invalidate stale cache entry: {err}"
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_run_storage(
+    repo: &GitRepo,
+    store: &CacheStore,
+    key: &CacheKey,
+    tree_before: &TreeHash,
+    fresh: bool,
+    exit_code: i32,
+    duration: Duration,
+    interrupted: bool,
+    output: OutputLog,
+) -> RunOutcome {
+    if interrupted {
+        return RunOutcome::Interrupted;
+    }
+    if output.is_truncated() {
+        if fresh {
+            invalidate_stale_entry(store, key);
+        }
+        return RunOutcome::Truncated;
+    }
+
+    match repo.tree_hash() {
+        Ok(tree_after) if tree_after == *tree_before => {
+            let entry = CacheEntry::from_run(tree_before, exit_code, duration, output);
+            match store.store(key, &entry) {
+                Ok(()) => {
+                    if fresh {
+                        RunOutcome::FreshStored
+                    } else {
+                        RunOutcome::MissStored
+                    }
+                }
+                Err(err) => {
+                    let _ = writeln!(io::stderr(), "dejatest: warning: {err}");
+                    if fresh {
+                        invalidate_stale_entry(store, key);
+                    }
+                    RunOutcome::Uncached
+                }
+            }
+        }
+        _ => {
+            if fresh {
+                invalidate_stale_entry(store, key);
+            }
+            RunOutcome::DirtyTree
+        }
+    }
+}
+
+fn run_uncached(
+    command: &[OsString],
+    cwd: &Path,
+    reason: Option<&str>,
+) -> Result<CachedRunReport, CacheError> {
+    if let Some(reason) = reason {
+        let _ = writeln!(io::stderr(), "dejatest: running uncached ({reason})");
+    }
+    let res = run_command(command, cwd)?;
+    Ok(CachedRunReport {
+        exit_code: res.exit_code,
+        outcome: RunOutcome::Uncached,
+        duration: res.duration,
+        saved: Duration::ZERO,
+    })
+}
+
+fn replay_hit(entry: &CacheEntry) -> Result<CachedRunReport, CacheError> {
+    let header = format_cache_header(&entry.meta, unix_now_secs());
+    let mut stderr = io::stderr();
+    let _ = writeln!(stderr, "{header}");
+    let _ = stderr.flush();
+    entry
+        .output
+        .replay(io::stdout(), stderr)
+        .map_err(|source| CacheError::Io {
+            context: "failed to replay cached output",
+            source,
+        })?;
+
+    Ok(CachedRunReport {
+        exit_code: entry.meta.exit_code,
+        outcome: RunOutcome::Hit,
+        duration: Duration::ZERO,
+        saved: Duration::from_millis(entry.meta.duration_ms),
+    })
+}
+
+#[must_use]
+pub fn format_cache_header(meta: &EntryMeta, now_unix_secs: u64) -> String {
+    let short_tree: String = meta.tree_hash.chars().take(7).collect();
+    let age = format_age(now_unix_secs.saturating_sub(meta.created_unix_secs));
+    let dur = format_duration(Duration::from_millis(meta.duration_ms));
+    if meta.exit_code == 0 {
+        format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0)")
+    } else {
+        format!(
+            "dejatest: cached (tree {short_tree}, {age}, {dur}, exit {}; rerun with --fresh)",
+            meta.exit_code
+        )
+    }
+}
+
+#[must_use]
+pub fn format_duration(dur: Duration) -> String {
+    let ms = dur.as_millis();
+    if ms < 1_000 {
+        return format!("{ms}ms");
+    }
+    let secs = dur.as_secs();
+    if secs < 10 {
+        let tenths = (ms % 1_000) / 100;
+        return format!("{secs}.{tenths}s");
+    }
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs / 60;
+    let rem_secs = secs % 60;
+    if mins < 60 {
+        return format!("{mins}m{rem_secs:02}s");
+    }
+    let hours = mins / 60;
+    let rem_mins = mins % 60;
+    format!("{hours}h{rem_mins:02}m")
+}
+
+fn format_age(age_secs: u64) -> String {
+    if age_secs < 5 {
+        "just now".to_string()
+    } else if age_secs < 60 {
+        format!("{age_secs}s ago")
+    } else if age_secs < 3_600 {
+        format!("{}m ago", age_secs / 60)
+    } else if age_secs < 86_400 {
+        format!("{}h ago", age_secs / 3_600)
+    } else {
+        format!("{}d ago", age_secs / 86_400)
+    }
+}
+
+fn unix_now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+fn create_unique_tmp_file(tmp_dir: &Path) -> Result<(PathBuf, File), CacheError> {
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+
+    for attempt in 0..1024u32 {
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let path = tmp_dir.join(format!("entry-{pid}-{nanos}-{seq}-{attempt}.tmp"));
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(source) => {
+                return Err(CacheError::Io {
+                    context: "failed to create temporary cache file",
+                    source,
+                });
+            }
+        }
+    }
+
+    Err(CacheError::Io {
+        context: "failed to allocate temporary cache file",
+        source: io::Error::new(io::ErrorKind::AlreadyExists, "exhausted temp file attempts"),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runner::StreamKind;
+
+    fn make_key(ch: char) -> CacheKey {
+        let tree = TreeHash::parse(std::iter::repeat_n(ch, 40).collect::<String>()).unwrap();
+        CacheKey::compute(CacheKeyInput {
+            tree_hash: &tree,
+            rel_cwd: Path::new(""),
+            command: &[OsString::from("mix"), OsString::from("test")],
+            resolved_program: None,
+            env: vec![],
+        })
+    }
+
+    #[test]
+    fn entry_codec_integrity_header_and_lru_pruning() {
+        let tree = TreeHash::parse("3fa2c91abcdef0123456789abcdef01234567890").unwrap();
+        let mut output = OutputLog::with_max_bytes(1024);
+        output.push(StreamKind::Stdout, b"ok\n");
+        output.push(StreamKind::Stderr, b"warn\n");
+        let mut entry = CacheEntry::from_run(&tree, 0, Duration::from_millis(41_200), output);
+        entry.meta.created_unix_secs = 1_000;
+
+        let encoded = entry.encode().unwrap();
+        let decoded = CacheEntry::decode(&encoded).unwrap();
+        assert_eq!(decoded.meta, entry.meta);
+        assert_eq!(
+            decoded.output.as_framed_bytes(),
+            entry.output.as_framed_bytes()
+        );
+
+        // Truncating right at a frame boundary (e.g. stripping all output) must fail decoding.
+        let header_only_len = encoded.len() - entry.output.as_framed_bytes().len();
+        assert!(
+            CacheEntry::decode(&encoded[..header_only_len]).is_err(),
+            "truncated payload at frame boundary must fail integrity check"
+        );
+        assert!(CacheEntry::decode(b"BAD!").is_err());
+
+        assert_eq!(
+            format_cache_header(&entry.meta, 1_240),
+            "dejatest: cached (tree 3fa2c91, 4m ago, 41s, exit 0)"
+        );
+        let fail_meta = EntryMeta {
+            exit_code: 1,
+            duration_ms: 1_450,
+            ..entry.meta.clone()
+        };
+        assert_eq!(
+            format_cache_header(&fail_meta, 1_002),
+            "dejatest: cached (tree 3fa2c91, just now, 1.4s, exit 1; rerun with --fresh)"
+        );
+
+        // LRU pruning keeps recently loaded entry and respects max_bytes.
+        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("dejatest-cache-test-{}-{seq}", std::process::id()));
+        let k_a = make_key('a');
+        let k_b = make_key('b');
+        let k_c = make_key('c');
+
+        let store = CacheStore::with_limits(dir.clone(), 2, u64::MAX);
+        store.store(&k_a, &entry).unwrap();
+        store.store(&k_b, &entry).unwrap();
+
+        // Age both entries, then load `k_a` to bump its mtime above `k_b`.
+        let old = SystemTime::now() - Duration::from_secs(60);
+        for k in [&k_a, &k_b] {
+            OpenOptions::new()
+                .write(true)
+                .open(store.entry_path(k))
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        assert!(
+            store.load(&k_a).is_some(),
+            "loading k_a refreshes its LRU mtime"
+        );
+
+        // Storing k_c should evict k_b (oldest) and retain k_a and k_c.
+        store.store(&k_c, &entry).unwrap();
+        assert!(
+            store.load(&k_a).is_some(),
+            "recently used k_a must survive LRU prune"
+        );
+        assert!(
+            store.load(&k_b).is_none(),
+            "least recently used k_b must be evicted"
+        );
+        assert!(
+            store.load(&k_c).is_some(),
+            "newly stored k_c must survive prune"
+        );
+
+        // Byte-limit store keeps only the newly stored entry when budget fits one entry.
+        let tight = CacheStore::with_limits(dir.clone(), 100, encoded.len() as u64);
+        tight.store(&k_c, &entry).unwrap();
+        assert_eq!(fs::read_dir(tight.entries_dir()).unwrap().count(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
