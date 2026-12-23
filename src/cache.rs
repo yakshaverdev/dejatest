@@ -4,6 +4,7 @@ use std::fmt::{self, Write as _};
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -12,9 +13,12 @@ use sha2::{Digest, Sha256};
 
 use crate::git::{GitRepo, TreeHash};
 use crate::key::{
-    CacheKey, CacheKeyInput, ProgramIdentity, collect_default_env, resolve_program_for_key,
+    CacheKey, CacheKeyInput, ProgramIdentity, collect_default_env, program_identity_for_path,
+    resolve_program_for_key,
 };
-use crate::runner::{ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError, run_command};
+use crate::runner::{
+    ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError, run_command_with_program,
+};
 use crate::stats::{EventLog, RunEvent};
 
 const ENTRY_MAGIC: &[u8; 4] = b"DJT1";
@@ -448,6 +452,20 @@ impl CacheStore {
     }
 }
 
+/// Environment variable that forces a fresh run (useful with transparent shims).
+pub const FRESH_ENV_VAR: &str = "DEJATEST_FRESH";
+
+/// Options controlling how [`execute_cached`] runs and formats cache notices.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions<'a> {
+    pub fresh: bool,
+    pub shimmed: bool,
+    pub exec_program: Option<&'a Path>,
+    /// Pre-discovered repository (avoids a duplicate `git rev-parse` when the
+    /// caller already checked whether `cwd` is inside a supported repo).
+    pub repo: Option<&'a GitRepo>,
+}
+
 /// Execute `command` in `cwd` using the repository's shared worktree cache.
 ///
 /// Falls back to running `command` directly uncached when already nested inside
@@ -456,16 +474,29 @@ impl CacheStore {
 pub fn execute_cached(
     command: &[OsString],
     cwd: &Path,
-    fresh: bool,
-    resolved_override: Option<&ProgramIdentity>,
+    options: &RunOptions<'_>,
 ) -> Result<CachedRunReport, CacheError> {
+    let fresh = options.fresh || env_flag_enabled(FRESH_ENV_VAR);
+    let exec_prog = options.exec_program;
+
     if env::var_os(ACTIVE_ENV_VAR).is_some() {
-        return run_uncached(command, cwd, None);
+        return run_uncached(command, exec_prog, cwd, None);
     }
 
-    let repo = match GitRepo::discover(cwd) {
-        Ok(repo) => repo,
-        Err(err) => return run_uncached(command, cwd, Some(&err.to_string())),
+    let discovered_repo;
+    let repo = if let Some(pre) = options.repo {
+        pre
+    } else {
+        match GitRepo::discover(cwd) {
+            Ok(r) => {
+                discovered_repo = r;
+                &discovered_repo
+            }
+            Err(err) => {
+                let reason = (!options.shimmed).then(|| err.to_string());
+                return run_uncached(command, exec_prog, cwd, reason.as_deref());
+            }
+        }
     };
 
     let env_snapshot = collect_default_env();
@@ -474,11 +505,13 @@ pub fn execute_cached(
 
     let compute_state = || -> Result<(TreeHash, CacheKey), String> {
         let tree = repo.tree_hash().map_err(|e| e.to_string())?;
-        let resolved_program = resolved_override.cloned().or_else(|| {
-            command
-                .first()
-                .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree))
-        });
+        let resolved_program: Option<ProgramIdentity> = exec_prog
+            .map(|p| program_identity_for_path(p, &repo.work_tree))
+            .or_else(|| {
+                command
+                    .first()
+                    .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree))
+            });
         let key = CacheKey::compute(CacheKeyInput {
             tree_hash: &tree,
             rel_cwd: &repo.rel_cwd,
@@ -489,70 +522,26 @@ pub fn execute_cached(
         Ok((tree, key))
     };
 
-    let (mut tree_before, mut key) = match compute_state() {
-        Ok(pair) => pair,
-        Err(err) => return run_uncached_logged(&event_log, command, cwd, Some(&err)),
+    let (mut lock, tree_before, key) = match prepare_locked_run(&store, fresh, &compute_state) {
+        LockStep::Hit(entry) => {
+            return replay_and_log(&event_log, command, &entry, options.shimmed);
+        }
+        LockStep::Uncached(reason) => {
+            return run_uncached_logged(
+                &event_log,
+                command,
+                exec_prog,
+                cwd,
+                options.shimmed,
+                reason.as_deref(),
+            );
+        }
+        LockStep::Run { lock, tree, key } => (lock, tree, key),
     };
 
-    let mut held_lock: Option<File> = None;
-
-    for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
-        // Fast path: serve existing entry without touching the lock.
-        if !fresh && let Some(entry) = store.load(&key) {
-            return replay_and_log(&event_log, command, &entry);
-        }
-
-        // Serialize concurrent identical misses via advisory stripe lock.
-        let (mut lock, waited) = match store.acquire_lock(&key, &tree_before, io::stderr()) {
-            Ok(pair) => pair,
-            Err(err) => {
-                return run_uncached_logged(&event_log, command, cwd, Some(&err.to_string()));
-            }
-        };
-
-        if waited {
-            // Re-hash and re-resolve executable identity after waiting in case
-            // files or symlinks changed while blocked on another agent's run.
-            let (tree_now, key_now) = match compute_state() {
-                Ok(pair) => pair,
-                Err(err) => {
-                    drop(lock);
-                    return run_uncached_logged(&event_log, command, cwd, Some(&err));
-                }
-            };
-            if key_now != key {
-                drop(lock);
-                tree_before = tree_now;
-                key = key_now;
-                if attempt + 1 == MAX_KEY_RECOMPUTE_ATTEMPTS {
-                    return run_uncached_logged(&event_log, command, cwd, None);
-                }
-                continue;
-            }
-        }
-
-        // Re-check after acquiring the lock: another agent may have just stored it.
-        if !fresh && let Some(entry) = store.load(&key) {
-            drop(lock);
-            return replay_and_log(&event_log, command, &entry);
-        }
-
-        // If the previous holder of this exact key marked it uncacheable
-        // (dirty tree or truncated output), drop the lock and run uncached so
-        // parallel agents do not serialize uncacheable suites. For stripe
-        // collisions or interrupted holders, keep the lock and lead the run.
-        if waited && !fresh && lock_marked_uncacheable(&mut lock, &key) {
-            drop(lock);
-            return run_uncached_logged(&event_log, command, cwd, None);
-        }
-
-        held_lock = Some(lock);
-        break;
-    }
-
-    let res = run_command(command, cwd)?;
+    let res = run_command_with_program(command, exec_prog, cwd)?;
     let outcome = finalize_run_storage(
-        &repo,
+        repo,
         &store,
         &key,
         &tree_before,
@@ -562,11 +551,9 @@ pub fn execute_cached(
         res.interrupted,
         res.output,
     );
-    if let Some(lock) = held_lock.as_mut() {
-        let uncacheable = matches!(outcome, RunOutcome::DirtyTree | RunOutcome::Truncated);
-        set_lock_uncacheable_marker(lock, uncacheable.then_some(&key));
-    }
-    drop(held_lock);
+    let uncacheable = matches!(outcome, RunOutcome::DirtyTree | RunOutcome::Truncated);
+    set_lock_uncacheable_marker(&mut lock, uncacheable.then_some(&key));
+    drop(lock);
 
     let report = CachedRunReport {
         exit_code: res.exit_code,
@@ -578,13 +565,132 @@ pub fn execute_cached(
     Ok(report)
 }
 
+enum LockStep {
+    Hit(CacheEntry),
+    Uncached(Option<String>),
+    Run {
+        lock: File,
+        tree: TreeHash,
+        key: CacheKey,
+    },
+}
+
+/// Convert a process exit code to [`ExitCode`], mapping values outside `0..=255`
+/// to `1` so non-zero failures never silently become `0`.
+#[must_use]
+pub fn exit_code_from_i32(code: i32) -> ExitCode {
+    if code == 0 {
+        ExitCode::SUCCESS
+    } else if let Ok(byte) = u8::try_from(code) {
+        ExitCode::from(byte)
+    } else {
+        ExitCode::from(1)
+    }
+}
+
+/// Run [`execute_cached`] and convert any error into a fallible stderr message
+/// and standard POSIX [`ExitCode`].
+#[must_use]
+pub fn execute_cached_to_exit_code(
+    command: &[OsString],
+    cwd: &Path,
+    options: &RunOptions<'_>,
+) -> ExitCode {
+    match execute_cached(command, cwd, options) {
+        Ok(report) => exit_code_from_i32(report.exit_code),
+        Err(CacheError::Run(err)) => {
+            let _ = writeln!(io::stderr(), "dejatest: {err}");
+            ExitCode::from(err.exit_code())
+        }
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "dejatest: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+fn prepare_locked_run(
+    store: &CacheStore,
+    fresh: bool,
+    compute_state: &impl Fn() -> Result<(TreeHash, CacheKey), String>,
+) -> LockStep {
+    let (mut tree_before, mut key) = match compute_state() {
+        Ok(pair) => pair,
+        Err(err) => return LockStep::Uncached(Some(err)),
+    };
+
+    for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
+        // Fast path: serve existing entry without touching the lock.
+        if !fresh && let Some(entry) = store.load(&key) {
+            return LockStep::Hit(entry);
+        }
+
+        // Serialize concurrent identical misses via advisory stripe lock.
+        let (mut lock, waited) = match store.acquire_lock(&key, &tree_before, io::stderr()) {
+            Ok(pair) => pair,
+            Err(err) => return LockStep::Uncached(Some(err.to_string())),
+        };
+
+        if waited {
+            // Re-hash and re-resolve executable identity after waiting in case
+            // files or symlinks changed while blocked on another agent's run.
+            let (tree_now, key_now) = match compute_state() {
+                Ok(pair) => pair,
+                Err(err) => {
+                    drop(lock);
+                    return LockStep::Uncached(Some(err));
+                }
+            };
+            if key_now != key {
+                drop(lock);
+                tree_before = tree_now;
+                key = key_now;
+                if attempt + 1 == MAX_KEY_RECOMPUTE_ATTEMPTS {
+                    return LockStep::Uncached(None);
+                }
+                continue;
+            }
+        }
+
+        // Re-check after acquiring the lock: another agent may have just stored it.
+        if !fresh && let Some(entry) = store.load(&key) {
+            drop(lock);
+            return LockStep::Hit(entry);
+        }
+
+        // If the previous holder of this exact key marked it uncacheable
+        // (dirty tree or truncated output), drop the lock and run uncached so
+        // parallel agents do not serialize uncacheable suites. For stripe
+        // collisions or interrupted holders, keep the lock and lead the run.
+        if waited && !fresh && lock_marked_uncacheable(&mut lock, &key) {
+            drop(lock);
+            return LockStep::Uncached(None);
+        }
+
+        return LockStep::Run {
+            lock,
+            tree: tree_before,
+            key,
+        };
+    }
+
+    LockStep::Uncached(None)
+}
+
+#[must_use]
+pub fn env_flag_enabled(name: &str) -> bool {
+    env::var_os(name).is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
 fn run_uncached_logged(
     log: &EventLog,
     command: &[OsString],
+    exec_prog: Option<&Path>,
     cwd: &Path,
+    shimmed: bool,
     reason: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
-    let report = run_uncached(command, cwd, reason)?;
+    let report = run_uncached(command, exec_prog, cwd, reason.filter(|_| !shimmed))?;
     record_event(log, command, &report);
     Ok(report)
 }
@@ -593,8 +699,9 @@ fn replay_and_log(
     log: &EventLog,
     command: &[OsString],
     entry: &CacheEntry,
+    shimmed: bool,
 ) -> Result<CachedRunReport, CacheError> {
-    let report = replay_hit(entry)?;
+    let report = replay_hit(entry, shimmed)?;
     record_event(log, command, &report);
     Ok(report)
 }
@@ -693,13 +800,14 @@ fn finalize_run_storage(
 
 fn run_uncached(
     command: &[OsString],
+    exec_prog: Option<&Path>,
     cwd: &Path,
     reason: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
     if let Some(reason) = reason {
         let _ = writeln!(io::stderr(), "dejatest: running uncached ({reason})");
     }
-    let res = run_command(command, cwd)?;
+    let res = run_command_with_program(command, exec_prog, cwd)?;
     Ok(CachedRunReport {
         exit_code: res.exit_code,
         outcome: RunOutcome::Uncached,
@@ -708,8 +816,8 @@ fn run_uncached(
     })
 }
 
-fn replay_hit(entry: &CacheEntry) -> Result<CachedRunReport, CacheError> {
-    let header = format_cache_header(&entry.meta, unix_now_secs());
+fn replay_hit(entry: &CacheEntry, shimmed: bool) -> Result<CachedRunReport, CacheError> {
+    let header = format_cache_header(&entry.meta, unix_now_secs(), shimmed);
     let mut stderr = io::stderr();
     let _ = writeln!(stderr, "{header}");
     let _ = stderr.flush();
@@ -730,12 +838,17 @@ fn replay_hit(entry: &CacheEntry) -> Result<CachedRunReport, CacheError> {
 }
 
 #[must_use]
-pub fn format_cache_header(meta: &EntryMeta, now_unix_secs: u64) -> String {
+pub fn format_cache_header(meta: &EntryMeta, now_unix_secs: u64, shimmed: bool) -> String {
     let short_tree: String = meta.tree_hash.chars().take(7).collect();
     let age = format_age(now_unix_secs.saturating_sub(meta.created_unix_secs));
     let dur = format_duration(Duration::from_millis(meta.duration_ms));
     if meta.exit_code == 0 {
         format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0)")
+    } else if shimmed {
+        format!(
+            "dejatest: cached (tree {short_tree}, {age}, {dur}, exit {}; rerun with DEJATEST_FRESH=1)",
+            meta.exit_code
+        )
     } else {
         format!(
             "dejatest: cached (tree {short_tree}, {age}, {dur}, exit {}; rerun with --fresh)",
@@ -866,7 +979,7 @@ mod tests {
         assert!(CacheEntry::decode(b"BAD!").is_err());
 
         assert_eq!(
-            format_cache_header(&entry.meta, 1_240),
+            format_cache_header(&entry.meta, 1_240, false),
             "dejatest: cached (tree 3fa2c91, 4m ago, 41s, exit 0)"
         );
         let fail_meta = EntryMeta {
@@ -875,8 +988,12 @@ mod tests {
             ..entry.meta.clone()
         };
         assert_eq!(
-            format_cache_header(&fail_meta, 1_002),
+            format_cache_header(&fail_meta, 1_002, false),
             "dejatest: cached (tree 3fa2c91, just now, 1.4s, exit 1; rerun with --fresh)"
+        );
+        assert_eq!(
+            format_cache_header(&fail_meta, 1_002, true),
+            "dejatest: cached (tree 3fa2c91, just now, 1.4s, exit 1; rerun with DEJATEST_FRESH=1)"
         );
 
         // LRU pruning keeps recently loaded entry and respects max_bytes.
