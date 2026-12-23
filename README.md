@@ -8,7 +8,17 @@ Like `go test` caching, for any test runner.
 
 ## Install
 
-Requires Rust 1.89+ and Git 2.31+ (Linux and macOS):
+Requires Git 2.31+ (Linux and macOS).
+
+Homebrew (macOS and Linux):
+
+```sh
+brew install yakshaverdev/tap/dejatest
+```
+
+Prebuilt binaries are also attached to each [GitHub Release](https://github.com/yakshaverdev/dejatest/releases) (`aarch64`/`x86_64` for macOS and Linux) with `SHA256SUMS.txt`.
+
+From source (requires Rust 1.89+):
 
 ```sh
 cargo install --locked --git https://github.com/yakshaverdev/dejatest
