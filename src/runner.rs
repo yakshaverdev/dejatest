@@ -334,6 +334,7 @@ where
     cmd.args(args)
         .current_dir(cwd)
         .env(ACTIVE_ENV_VAR, "1")
+        .env_remove(crate::cache::VERBOSE_ENV_VAR)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

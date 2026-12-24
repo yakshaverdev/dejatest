@@ -113,7 +113,8 @@ fn spawn_dejatest_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]
     apply_isolated_git_env(&mut cmd);
     cmd.env_remove("DEJATEST_ACTIVE")
         .env_remove("DEJATEST_FRESH")
-        .env_remove("DEJATEST_DISABLE");
+        .env_remove("DEJATEST_DISABLE")
+        .env_remove("DEJATEST_VERBOSE");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -677,10 +678,17 @@ fn assert_excluded_exit_codes_and_errors(root: &Path, repo: &Path, counter: &Pat
     assert_eq!(line_count(counter), 9);
 
     // Neither the old pass nor the excluded exit 4 is cached now.
-    let repeat_exit4 = run_dejatest(repo, &["--", "sh", "-c", &exit4_script]);
+    let repeat_exit4 = run_dejatest(repo, &["--verbose", "--", "sh", "-c", &exit4_script]);
     assert_eq!(repeat_exit4.status.code(), Some(4));
-    assert!(!String::from_utf8_lossy(&repeat_exit4.stderr).contains("dejatest: cached"));
+    let exit4_err = String::from_utf8_lossy(&repeat_exit4.stderr);
+    assert!(!exit4_err.contains("dejatest: cached"));
+    assert!(
+        exit4_err.contains("dejatest: not cached (exit code 4 excluded by .dejatest.toml)"),
+        "stderr={exit4_err:?}"
+    );
     assert_eq!(line_count(counter), 10);
+
+    assert_verbose_diagnostics(repo);
 
     // 6. Filter that excludes the entire tree fails closed (runs uncached).
     fs::write(repo.join(".dejatest.toml"), "ignore = [\"**\"]\n").unwrap();
@@ -694,4 +702,87 @@ fn assert_excluded_exit_codes_and_errors(root: &Path, repo: &Path, counter: &Pat
     assert_eq!(bad_cfg.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&bad_cfg.stdout), "still-runs\n");
     assert!(String::from_utf8_lossy(&bad_cfg.stderr).contains("invalid .dejatest.toml"));
+}
+
+fn assert_verbose_diagnostics(repo: &Path) {
+    // Verbose mode reports stored runs and exact dirty paths (without duplicating `.dejatest.toml`).
+    let stored_v = run_dejatest(repo, &["--verbose", "--", "sh", "-c", "echo clean-v"]);
+    assert_eq!(stored_v.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&stored_v.stderr).contains("dejatest: stored (tree "),
+        "stderr={}",
+        String::from_utf8_lossy(&stored_v.stderr)
+    );
+
+    let orig_toml = fs::read_to_string(repo.join(".dejatest.toml")).unwrap();
+    let dirty_v = run_dejatest_with_env(
+        repo,
+        &[
+            "--",
+            "sh",
+            "-c",
+            "echo '# d' >> .dejatest.toml; for i in 1 2 3 4 5; do echo x > \"dirty_$i.txt\"; done; echo done",
+        ],
+        &[("DEJATEST_VERBOSE", "1")],
+    );
+    assert_eq!(dirty_v.status.code(), Some(0));
+    let dirty_err = String::from_utf8_lossy(&dirty_v.stderr);
+    assert!(
+        dirty_err.contains("dejatest: not cached (dirty tree: ")
+            && dirty_err.matches(".dejatest.toml").count() == 1
+            && dirty_err.contains("(+1 more)"),
+        "stderr={dirty_err:?}"
+    );
+    fs::write(repo.join(".dejatest.toml"), &orig_toml).unwrap();
+    for i in 1..=5 {
+        let _ = fs::remove_file(repo.join(format!("dirty_{i}.txt")));
+    }
+
+    // Inherited `DEJATEST_VERBOSE=1` must NOT leak nested diagnostic lines into cached output.
+    let nested_v = run_dejatest_with_env(
+        repo,
+        &["--", dejatest_bin(), "--", "sh", "-c", "echo inner-v"],
+        &[("DEJATEST_VERBOSE", "1")],
+    );
+    assert_eq!(nested_v.status.code(), Some(0));
+    let nested_hit = run_dejatest(
+        repo,
+        &["--", dejatest_bin(), "--", "sh", "-c", "echo inner-v"],
+    );
+    let nested_hit_err = String::from_utf8_lossy(&nested_hit.stderr);
+    assert!(nested_hit_err.contains("dejatest: cached"));
+    assert!(
+        !nested_hit_err.contains("nested dejatest run"),
+        "nested verbose notice must not be cached: {nested_hit_err:?}"
+    );
+
+    // Control characters in mid-run config errors are sanitized on a single stderr line.
+    let bad_err_v = run_dejatest(
+        repo,
+        &[
+            "--verbose",
+            "--",
+            "sh",
+            "-c",
+            "printf 'env = [\"bad\\033[31m\\n\"]\\n' > .dejatest.toml; echo ok",
+        ],
+    );
+    let bad_err_stderr = String::from_utf8_lossy(&bad_err_v.stderr);
+    assert!(bad_err_stderr.contains("dejatest: not cached (dirty inputs: "));
+    assert!(
+        !bad_err_stderr.contains('\x1b'),
+        "stderr={bad_err_stderr:?}"
+    );
+    fs::write(repo.join(".dejatest.toml"), &orig_toml).unwrap();
+
+    // Verbose mode explains DEJATEST_DISABLE bypass too.
+    let dis_v = run_dejatest_with_env(
+        repo,
+        &["--verbose", "--", "sh", "-c", "echo off"],
+        &[("DEJATEST_DISABLE", "1")],
+    );
+    assert!(
+        String::from_utf8_lossy(&dis_v.stderr)
+            .contains("dejatest: not cached (disabled via DEJATEST_DISABLE)")
+    );
 }

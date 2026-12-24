@@ -7,7 +7,7 @@ use clap::{Parser, Subcommand};
     name = "dejatest",
     version,
     about = "Skip test runs that already happened on identical code.",
-    after_help = "Environment:\n  DEJATEST_FRESH=1    Force a real run and replace any stored result\n  DEJATEST_DISABLE=1  Bypass caching completely (takes precedence over --fresh)",
+    after_help = "Environment:\n  DEJATEST_FRESH=1    Force a real run and replace any stored result\n  DEJATEST_DISABLE=1  Bypass caching completely (takes precedence over --fresh)\n  DEJATEST_VERBOSE=1  Print why runs were stored or skipped to stderr",
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true
 )]
@@ -15,6 +15,10 @@ pub struct Cli {
     /// Force a real run and replace any stored result
     #[arg(long)]
     pub fresh: bool,
+
+    /// Print cache decisions (stored, dirty paths, skipped reasons) to stderr
+    #[arg(short = 'v', long)]
+    pub verbose: bool,
 
     /// Limit the working-tree hash to specific path(s) (repeatable)
     #[arg(long = "scope", value_name = "PATH")]
@@ -38,6 +42,7 @@ pub enum Command {
 pub enum Action {
     Run {
         fresh: bool,
+        verbose: bool,
         scopes: Vec<OsString>,
         command: Vec<OsString>,
     },
@@ -58,13 +63,14 @@ impl Cli {
 
         if self.command.first().is_none_or(|arg| arg.is_empty()) {
             return Err(
-                "missing or empty command; usage: dejatest [--fresh] [--scope <path>]... -- <cmd> [args...]"
+                "missing or empty command; usage: dejatest [--fresh] [--verbose] [--scope <path>]... -- <cmd> [args...]"
                     .into(),
             );
         }
 
         Ok(Action::Run {
             fresh: self.fresh,
+            verbose: self.verbose,
             scopes: self.scopes,
             command: self.command,
         })
@@ -79,84 +85,70 @@ mod tests {
         args.iter().map(OsString::from).collect()
     }
 
+    fn run_action(fresh: bool, verbose: bool, scopes: &[&str], cmd: &[&str]) -> Action {
+        Action::Run {
+            fresh,
+            verbose,
+            scopes: os_vec(scopes),
+            command: os_vec(cmd),
+        }
+    }
+
     #[test]
     fn cli_parsing_cases() {
-        let cases: &[(&str, &[&str], Result<Action, ()>)] = &[
+        let cases: &[(&str, &[&str], Action)] = &[
             (
                 "basic command",
                 &["dejatest", "--", "mix", "test"],
-                Ok(Action::Run {
-                    fresh: false,
-                    scopes: vec![],
-                    command: os_vec(&["mix", "test"]),
-                }),
+                run_action(false, false, &[], &["mix", "test"]),
             ),
             (
-                "fresh and repeatable scopes before separator",
+                "fresh, verbose, and repeatable scopes before separator",
                 &[
-                    "dejatest", "--fresh", "--scope", "backend", "--scope", "shared", "--", "mix",
-                    "test", "--trace", "--fresh",
+                    "dejatest",
+                    "--fresh",
+                    "--verbose",
+                    "--scope",
+                    "backend",
+                    "--scope",
+                    "shared",
+                    "--",
+                    "mix",
+                    "test",
+                    "--trace",
+                    "--fresh",
                 ],
-                Ok(Action::Run {
-                    fresh: true,
-                    scopes: os_vec(&["backend", "shared"]),
-                    command: os_vec(&["mix", "test", "--trace", "--fresh"]),
-                }),
+                run_action(
+                    true,
+                    true,
+                    &["backend", "shared"],
+                    &["mix", "test", "--trace", "--fresh"],
+                ),
+            ),
+            (
+                "short verbose flag before separator",
+                &["dejatest", "-v", "--", "pytest"],
+                run_action(false, true, &[], &["pytest"]),
             ),
             (
                 "command named stats after separator",
                 &["dejatest", "--", "stats", "--verbose"],
-                Ok(Action::Run {
-                    fresh: false,
-                    scopes: vec![],
-                    command: os_vec(&["stats", "--verbose"]),
-                }),
+                run_action(false, false, &[], &["stats", "--verbose"]),
             ),
             (
                 "empty argument after executable preserved",
                 &["dejatest", "--", "echo", ""],
-                Ok(Action::Run {
-                    fresh: false,
-                    scopes: vec![],
-                    command: os_vec(&["echo", ""]),
-                }),
+                run_action(false, false, &[], &["echo", ""]),
             ),
-            (
-                "stats subcommand",
-                &["dejatest", "stats"],
-                Ok(Action::Stats),
-            ),
-            ("missing command fails", &["dejatest"], Err(())),
-            ("empty separator fails", &["dejatest", "--"], Err(())),
-            ("empty executable fails", &["dejatest", "--", ""], Err(())),
-            (
-                "empty scope fails",
-                &["dejatest", "--scope", "", "--", "pytest"],
-                Err(()),
-            ),
-            (
-                "fresh with subcommand fails",
-                &["dejatest", "--fresh", "stats"],
-                Err(()),
-            ),
-            (
-                "scope with subcommand fails",
-                &["dejatest", "--scope", "backend", "stats"],
-                Err(()),
-            ),
-            (
-                "bare command without separator fails",
-                &["dejatest", "mix", "test"],
-                Err(()),
-            ),
+            ("stats subcommand", &["dejatest", "stats"], Action::Stats),
         ];
 
         for (name, argv, expected) in cases {
-            let parsed = Cli::try_parse_from(*argv)
-                .map_err(|_| ())
-                .and_then(|cli| cli.into_action().map_err(|_| ()));
+            let parsed = Cli::try_parse_from(*argv).unwrap().into_action().unwrap();
             assert_eq!(parsed, *expected, "case: {name}");
         }
+
+        assert_invalid_cli_cases();
 
         #[cfg(unix)]
         {
@@ -176,11 +168,46 @@ mod tests {
                 parsed,
                 Action::Run {
                     fresh: false,
+                    verbose: false,
                     scopes: vec![non_utf8.clone()],
                     command: vec![OsString::from("pytest"), non_utf8],
                 },
                 "case: unix non-UTF-8 argument is preserved"
             );
+        }
+    }
+
+    fn assert_invalid_cli_cases() {
+        let error_cases: &[(&str, &[&str])] = &[
+            ("missing command fails", &["dejatest"]),
+            ("empty separator fails", &["dejatest", "--"]),
+            ("empty executable fails", &["dejatest", "--", ""]),
+            (
+                "empty scope fails",
+                &["dejatest", "--scope", "", "--", "pytest"],
+            ),
+            (
+                "fresh with subcommand fails",
+                &["dejatest", "--fresh", "stats"],
+            ),
+            (
+                "verbose with subcommand fails",
+                &["dejatest", "--verbose", "stats"],
+            ),
+            (
+                "scope with subcommand fails",
+                &["dejatest", "--scope", "backend", "stats"],
+            ),
+            (
+                "bare command without separator fails",
+                &["dejatest", "mix", "test"],
+            ),
+        ];
+        for (name, argv) in error_cases {
+            let parsed = Cli::try_parse_from(*argv)
+                .map_err(|_| ())
+                .and_then(|cli| cli.into_action().map_err(|_| ()));
+            assert!(parsed.is_err(), "case: {name}");
         }
     }
 }

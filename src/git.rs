@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -26,6 +26,36 @@ const GIT_PATHSPEC_ENV_VARS: &[&str] = &[
 
 const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
+
+/// Summary of paths differing between two git trees.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeDiffSummary {
+    pub paths: Vec<String>,
+    pub extra: usize,
+    pub includes_config: bool,
+}
+
+/// Replace ASCII/Unicode control and bidirectional override characters so
+/// arbitrary filenames or error messages are safe on a single stderr line.
+#[must_use]
+pub(crate) fn sanitize_terminal_text(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if matches!(c, '\n' | '\r' | '\t') {
+                ' '
+            } else if c.is_control()
+                || matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+                )
+            {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TreeHash(String);
@@ -392,6 +422,94 @@ impl GitRepo {
         }
 
         Ok(hash)
+    }
+
+    /// Return up to `limit` paths that differ between two tree hashes, plus the
+    /// count of any additional differing paths beyond `limit`.
+    ///
+    /// Streams `git diff-tree -r --name-only -z` so Rust-side memory stays
+    /// O(`limit`) and discards git stderr to prevent pipe deadlocks.
+    pub fn diff_tree_paths(
+        &self,
+        before: &TreeHash,
+        after: &TreeHash,
+        limit: usize,
+    ) -> Result<TreeDiffSummary, GitError> {
+        let mut cmd = Command::new("git");
+        for var in GIT_REPO_ENV_VARS.iter().chain(GIT_PATHSPEC_ENV_VARS) {
+            cmd.env_remove(var);
+        }
+        let mut child = cmd
+            .args([
+                "diff-tree",
+                "-r",
+                "--name-only",
+                "-z",
+                before.as_str(),
+                after.as_str(),
+            ])
+            .current_dir(&self.work_tree)
+            .env("LC_ALL", "C")
+            .env("GIT_DIR", &self.git_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|source| GitError::Spawn {
+                command: "git diff-tree",
+                source,
+            })?;
+
+        let mut reader = BufReader::new(child.stdout.take().expect("stdout was piped"));
+        let mut paths = Vec::with_capacity(limit);
+        let mut extra = 0usize;
+        let mut includes_config = false;
+        let mut rec = Vec::new();
+        let config_bytes = crate::config::CONFIG_FILE_NAME.as_bytes();
+        loop {
+            rec.clear();
+            let n = reader
+                .read_until(0, &mut rec)
+                .map_err(|source| GitError::Io {
+                    context: "failed reading `git diff-tree` output",
+                    source,
+                })?;
+            if n == 0 {
+                break;
+            }
+            if rec.last() == Some(&0) {
+                rec.pop();
+            }
+            if rec.is_empty() {
+                continue;
+            }
+            if rec.as_slice() == config_bytes {
+                includes_config = true;
+            }
+            if paths.len() < limit {
+                paths.push(sanitize_terminal_text(&String::from_utf8_lossy(&rec)));
+            } else {
+                extra += 1;
+            }
+        }
+        drop(reader);
+
+        let status = child.wait().map_err(|source| GitError::Io {
+            context: "failed waiting for `git diff-tree`",
+            source,
+        })?;
+        if !status.success() {
+            return Err(GitError::CommandFailed {
+                command: "git diff-tree",
+                stderr: String::new(),
+            });
+        }
+
+        Ok(TreeDiffSummary {
+            paths,
+            extra,
+            includes_config,
+        })
     }
 
     fn remove_matching_from_index(
@@ -792,6 +910,14 @@ mod tests {
         fs::write(repo_dir.join("new.txt"), "hello\n").unwrap();
         let h_untracked = repo.tree_hash().unwrap();
         assert_ne!(h_untracked, h_v1, "untracked file must change hash");
+        assert_eq!(
+            repo.diff_tree_paths(&h_v1, &h_untracked, 5).unwrap(),
+            TreeDiffSummary {
+                paths: vec!["new.txt".to_string()],
+                extra: 0,
+                includes_config: false,
+            }
+        );
 
         // Racy-clean regression: record `past` mtime in the index, then write a same-size edit
         // carrying the exact same `past` mtime so git must rely on the index's preserved mtime.

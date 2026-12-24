@@ -32,10 +32,15 @@ fn main() -> ExitCode {
     match action {
         Action::Run {
             fresh,
+            verbose,
             scopes,
             command,
         } => {
-            let options = RunOptions { fresh, scopes };
+            let options = RunOptions {
+                fresh,
+                verbose,
+                scopes,
+            };
             execute_cached_to_exit_code(&command, &cwd, &options)
         }
         Action::Stats => run_stats(&cwd),
