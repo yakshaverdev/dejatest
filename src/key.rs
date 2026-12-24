@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
@@ -7,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::git::TreeHash;
 
-const KEY_VERSION: &[u8] = b"dejatest-key-v1";
+const KEY_VERSION: &[u8] = b"dejatest-key-v2";
 
 /// Environment variables that commonly alter test execution or output.
 pub const DEFAULT_ENV_VARS: &[&str] = &[
@@ -70,6 +71,11 @@ pub struct CacheKeyInput<'a> {
     pub command: &'a [OsString],
     pub resolved_program: Option<&'a ProgramIdentity>,
     pub env: Vec<(OsString, Option<OsString>)>,
+    pub scopes: &'a [PathBuf],
+    pub ignores: &'a [String],
+    pub extra_files_hash: Option<&'a str>,
+    pub program_content_hash: Option<&'a str>,
+    pub no_cache_exit_codes: &'a [i32],
 }
 
 impl CacheKey {
@@ -110,6 +116,37 @@ impl CacheKey {
             }
         }
 
+        update_len(&mut hasher, input.scopes.len());
+        for scope in input.scopes {
+            update_bytes(&mut hasher, scope.as_os_str().as_encoded_bytes());
+        }
+
+        update_len(&mut hasher, input.ignores.len());
+        for ig in input.ignores {
+            update_bytes(&mut hasher, ig.as_bytes());
+        }
+
+        match input.extra_files_hash {
+            Some(digest) => {
+                hasher.update([1u8]);
+                update_bytes(&mut hasher, digest.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        match input.program_content_hash {
+            Some(digest) => {
+                hasher.update([1u8]);
+                update_bytes(&mut hasher, digest.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        update_len(&mut hasher, input.no_cache_exit_codes.len());
+        for code in input.no_cache_exit_codes {
+            hasher.update(code.to_le_bytes());
+        }
+
         let digest = hasher.finalize();
         let mut hex = String::with_capacity(digest.len() * 2);
         for byte in digest {
@@ -122,9 +159,19 @@ impl CacheKey {
 /// Snapshot the default relevant environment variables from the current process.
 #[must_use]
 pub fn collect_default_env() -> Vec<(OsString, Option<OsString>)> {
-    DEFAULT_ENV_VARS
-        .iter()
-        .map(|&name| (OsString::from(name), env::var_os(name)))
+    collect_env(&[])
+}
+
+/// Snapshot the union of [`DEFAULT_ENV_VARS`] and `extra_vars` (deduplicated).
+#[must_use]
+pub fn collect_env(extra_vars: &[String]) -> Vec<(OsString, Option<OsString>)> {
+    let mut names: BTreeSet<&str> = DEFAULT_ENV_VARS.iter().copied().collect();
+    for var in extra_vars {
+        names.insert(var.as_str());
+    }
+    names
+        .into_iter()
+        .map(|name| (OsString::from(name), env::var_os(name)))
         .collect()
 }
 
@@ -252,6 +299,11 @@ mod tests {
             command,
             resolved_program,
             env,
+            scopes: &[],
+            ignores: &[],
+            extra_files_hash: None,
+            program_content_hash: None,
+            no_cache_exit_codes: &[],
         })
     }
 
@@ -310,6 +362,10 @@ mod tests {
         for (label, variant) in variants {
             assert_ne!(base, variant, "case must invalidate key: {label}");
         }
+        assert_config_key_variants(&base, &t_a, &cmd, &prog, &env);
+
+        // Duplicate built-in var in extra_vars must not change collect_env output.
+        assert_eq!(collect_env(&["CI".to_string()]), collect_default_env());
 
         assert_ne!(
             make_key(&t_a, "", &os_vec(&["a", "b c"]), None, vec![]),
@@ -336,6 +392,73 @@ mod tests {
                 vec![],
             );
             assert_ne!(first, second, "distinct non-UTF-8 args must not collide");
+        }
+    }
+
+    fn assert_config_key_variants(
+        base: &CacheKey,
+        tree_hash: &TreeHash,
+        command: &[OsString],
+        prog: &ProgramIdentity,
+        env: &[(OsString, Option<OsString>)],
+    ) {
+        let scopes = [PathBuf::from("backend")];
+        let ignores = ["docs/".to_string()];
+        let mk = || CacheKeyInput {
+            tree_hash,
+            rel_cwd: Path::new(""),
+            command,
+            resolved_program: Some(prog),
+            env: env.to_vec(),
+            scopes: &[],
+            ignores: &[],
+            extra_files_hash: None,
+            program_content_hash: None,
+            no_cache_exit_codes: &[],
+        };
+        let cases = [
+            (
+                "scopes",
+                CacheKeyInput {
+                    scopes: &scopes,
+                    ..mk()
+                },
+            ),
+            (
+                "ignores",
+                CacheKeyInput {
+                    ignores: &ignores,
+                    ..mk()
+                },
+            ),
+            (
+                "extra files hash",
+                CacheKeyInput {
+                    extra_files_hash: Some("deadbeef"),
+                    ..mk()
+                },
+            ),
+            (
+                "program content hash",
+                CacheKeyInput {
+                    program_content_hash: Some("cafebabe"),
+                    ..mk()
+                },
+            ),
+            (
+                "no_cache_exit_codes",
+                CacheKeyInput {
+                    no_cache_exit_codes: &[4],
+                    ..mk()
+                },
+            ),
+        ];
+        for (label, input) in cases {
+            assert_ne!(
+                *base,
+                CacheKey::compute(input),
+                "case must invalidate key: {label}"
+            );
         }
     }
 

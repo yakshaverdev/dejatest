@@ -16,6 +16,10 @@ pub struct Cli {
     #[arg(long)]
     pub fresh: bool,
 
+    /// Limit the working-tree hash to specific path(s) (repeatable)
+    #[arg(long = "scope", value_name = "PATH")]
+    pub scopes: Vec<OsString>,
+
     /// Test command and arguments to execute (after `--`)
     #[arg(last = true, required = true, value_name = "CMD")]
     pub command: Vec<OsString>,
@@ -32,7 +36,11 @@ pub enum Command {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
-    Run { fresh: bool, command: Vec<OsString> },
+    Run {
+        fresh: bool,
+        scopes: Vec<OsString>,
+        command: Vec<OsString>,
+    },
     Stats,
 }
 
@@ -44,14 +52,20 @@ impl Cli {
             });
         }
 
+        if self.scopes.iter().any(|s| s.is_empty()) {
+            return Err("empty --scope path; pass a non-empty file or directory path".into());
+        }
+
         if self.command.first().is_none_or(|arg| arg.is_empty()) {
             return Err(
-                "missing or empty command; usage: dejatest [--fresh] -- <cmd> [args...]".into(),
+                "missing or empty command; usage: dejatest [--fresh] [--scope <path>]... -- <cmd> [args...]"
+                    .into(),
             );
         }
 
         Ok(Action::Run {
             fresh: self.fresh,
+            scopes: self.scopes,
             command: self.command,
         })
     }
@@ -73,16 +87,19 @@ mod tests {
                 &["dejatest", "--", "mix", "test"],
                 Ok(Action::Run {
                     fresh: false,
+                    scopes: vec![],
                     command: os_vec(&["mix", "test"]),
                 }),
             ),
             (
-                "fresh before separator and flags after separator",
+                "fresh and repeatable scopes before separator",
                 &[
-                    "dejatest", "--fresh", "--", "mix", "test", "--trace", "--fresh",
+                    "dejatest", "--fresh", "--scope", "backend", "--scope", "shared", "--", "mix",
+                    "test", "--trace", "--fresh",
                 ],
                 Ok(Action::Run {
                     fresh: true,
+                    scopes: os_vec(&["backend", "shared"]),
                     command: os_vec(&["mix", "test", "--trace", "--fresh"]),
                 }),
             ),
@@ -91,6 +108,7 @@ mod tests {
                 &["dejatest", "--", "stats", "--verbose"],
                 Ok(Action::Run {
                     fresh: false,
+                    scopes: vec![],
                     command: os_vec(&["stats", "--verbose"]),
                 }),
             ),
@@ -99,6 +117,7 @@ mod tests {
                 &["dejatest", "--", "echo", ""],
                 Ok(Action::Run {
                     fresh: false,
+                    scopes: vec![],
                     command: os_vec(&["echo", ""]),
                 }),
             ),
@@ -111,8 +130,18 @@ mod tests {
             ("empty separator fails", &["dejatest", "--"], Err(())),
             ("empty executable fails", &["dejatest", "--", ""], Err(())),
             (
+                "empty scope fails",
+                &["dejatest", "--scope", "", "--", "pytest"],
+                Err(()),
+            ),
+            (
                 "fresh with subcommand fails",
                 &["dejatest", "--fresh", "stats"],
+                Err(()),
+            ),
+            (
+                "scope with subcommand fails",
+                &["dejatest", "--scope", "backend", "stats"],
                 Err(()),
             ),
             (
@@ -136,6 +165,8 @@ mod tests {
             let non_utf8 = OsString::from_vec(vec![0xff, 0xfe]);
             let argv = vec![
                 OsString::from("dejatest"),
+                OsString::from("--scope"),
+                non_utf8.clone(),
                 OsString::from("--"),
                 OsString::from("pytest"),
                 non_utf8.clone(),
@@ -145,6 +176,7 @@ mod tests {
                 parsed,
                 Action::Run {
                     fresh: false,
+                    scopes: vec![non_utf8.clone()],
                     command: vec![OsString::from("pytest"), non_utf8],
                 },
                 "case: unix non-UTF-8 argument is preserved"

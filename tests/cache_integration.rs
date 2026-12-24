@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::{BufRead, BufReader};
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -452,4 +453,245 @@ fn worktree_sharing_and_concurrent_locking() {
         "seen:v2-during-wait\n",
         "waiter must recompute key after wait instead of replaying stale v1"
     );
+}
+
+#[test]
+fn config_env_files_ignore_scope_and_excluded_exit_codes() {
+    let tmp = TempDir::new("config");
+    let repo = init_repo(&tmp.0);
+    let counter = tmp.0.join("count.log");
+
+    fs::create_dir_all(repo.join("backend")).unwrap();
+    fs::create_dir_all(repo.join("frontend")).unwrap();
+    fs::create_dir_all(repo.join("docs")).unwrap();
+    fs::write(repo.join(".gitignore"), ".env\n").unwrap();
+    fs::write(repo.join("backend/app.py"), "v1\n").unwrap();
+    fs::write(repo.join("frontend/ui.ts"), "ui1\n").unwrap();
+    fs::write(repo.join("docs/guide.txt"), "doc1\n").unwrap();
+    fs::write(repo.join("README.md"), "readme1\n").unwrap();
+    fs::write(
+        repo.join(".dejatest.toml"),
+        r#"
+env = ["DB_URL"]
+files = [".env"]
+ignore = ["docs/", "**/*.md"]
+no_cache_exit_codes = [4]
+"#,
+    )
+    .unwrap();
+    fs::write(repo.join(".env"), "SECRET=alpha\n").unwrap();
+
+    let script = format!(
+        "echo x >> '{}'; printf 'db=%s env=%s app=%s\\n' \"$DB_URL\" \"$(cat .env)\" \"$(cat backend/app.py)\"",
+        counter.display()
+    );
+
+    // 1. Extra `env` var in `.dejatest.toml` separates keys; switching back hits.
+    let db1 = run_dejatest_with_env(&repo, &["--", "sh", "-c", &script], &[("DB_URL", "one")]);
+    assert_eq!(
+        String::from_utf8_lossy(&db1.stdout),
+        "db=one env=SECRET=alpha app=v1\n"
+    );
+    let db2 = run_dejatest_with_env(&repo, &["--", "sh", "-c", &script], &[("DB_URL", "two")]);
+    assert_eq!(
+        String::from_utf8_lossy(&db2.stdout),
+        "db=two env=SECRET=alpha app=v1\n"
+    );
+    assert_eq!(line_count(&counter), 2);
+
+    let db1_hit = run_dejatest_with_env(&repo, &["--", "sh", "-c", &script], &[("DB_URL", "one")]);
+    assert!(String::from_utf8_lossy(&db1_hit.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(&counter), 2);
+
+    // 2. Ignored paths (`docs/`, `**/*.md`) do not invalidate the cache.
+    fs::write(repo.join("docs/guide.txt"), "doc2\n").unwrap();
+    fs::write(repo.join("README.md"), "readme2\n").unwrap();
+    let after_docs =
+        run_dejatest_with_env(&repo, &["--", "sh", "-c", &script], &[("DB_URL", "one")]);
+    assert!(String::from_utf8_lossy(&after_docs.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(&counter), 2);
+
+    // 3. Gitignored file listed in `files` invalidates on edit, and mid-run edits are not cached.
+    fs::write(repo.join(".env"), "SECRET=beta\n").unwrap();
+    let after_env =
+        run_dejatest_with_env(&repo, &["--", "sh", "-c", &script], &[("DB_URL", "one")]);
+    assert_eq!(
+        String::from_utf8_lossy(&after_env.stdout),
+        "db=one env=SECRET=beta app=v1\n"
+    );
+    assert_eq!(line_count(&counter), 3);
+
+    let mutate_env = format!(
+        "echo x >> '{}'; echo 'SECRET=mutated' > .env; echo ran",
+        counter.display()
+    );
+    let mut_run = run_dejatest(&repo, &["--", "sh", "-c", &mutate_env]);
+    assert_eq!(String::from_utf8_lossy(&mut_run.stdout), "ran\n");
+    fs::write(repo.join(".env"), "SECRET=beta\n").unwrap();
+    let after_mut = run_dejatest(&repo, &["--", "sh", "-c", &mutate_env]);
+    assert!(!String::from_utf8_lossy(&after_mut.stderr).contains("dejatest: cached"));
+    fs::write(repo.join(".env"), "SECRET=beta\n").unwrap();
+    assert_eq!(line_count(&counter), 5);
+
+    // 4. `--scope` isolates backend from frontend changes.
+    assert_scope_and_excluded_exit_codes(&tmp.0, &repo, &counter, &script);
+}
+
+fn assert_scope_and_excluded_exit_codes(root: &Path, repo: &Path, counter: &Path, script: &str) {
+    let scoped1 = run_dejatest_with_env(
+        repo,
+        &["--scope", "backend", "--", "sh", "-c", script],
+        &[("DB_URL", "one")],
+    );
+    assert_eq!(scoped1.status.code(), Some(0));
+    assert_eq!(line_count(counter), 6);
+
+    fs::write(repo.join("frontend/ui.ts"), "ui2\n").unwrap();
+    let scoped_hit = run_dejatest_with_env(
+        repo,
+        &["--scope", "backend", "--", "sh", "-c", script],
+        &[("DB_URL", "one")],
+    );
+    assert!(String::from_utf8_lossy(&scoped_hit.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(counter), 6);
+
+    fs::write(repo.join("backend/app.py"), "v2\n").unwrap();
+    let scoped_miss = run_dejatest_with_env(
+        repo,
+        &["--scope", "backend", "--", "sh", "-c", script],
+        &[("DB_URL", "one")],
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&scoped_miss.stdout),
+        "db=one env=SECRET=beta app=v2\n"
+    );
+    assert_eq!(line_count(counter), 7);
+
+    // Nonexistent `--scope` falls back to uncached with a clear diagnostic.
+    let bad_scope = run_dejatest(
+        repo,
+        &["--scope", "missing_dir", "--", "sh", "-c", "echo ok"],
+    );
+    assert_eq!(bad_scope.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&bad_scope.stderr).contains("does not exist in repository"));
+
+    // Editing an in-repo runner script outside `--scope` still invalidates the cache.
+    let runner = repo.join("run.sh");
+    fs::write(&runner, "#!/bin/sh\necho runner-v1\n").unwrap();
+    fs::set_permissions(&runner, fs::Permissions::from_mode(0o755)).unwrap();
+    let r1 = run_dejatest(repo, &["--scope", "backend", "--", "./run.sh"]);
+    assert_eq!(String::from_utf8_lossy(&r1.stdout), "runner-v1\n");
+    fs::write(&runner, "#!/bin/sh\necho runner-v2\n").unwrap();
+    let r2 = run_dejatest(repo, &["--scope", "backend", "--", "./run.sh"]);
+    assert_eq!(String::from_utf8_lossy(&r2.stdout), "runner-v2\n");
+    assert!(!String::from_utf8_lossy(&r2.stderr).contains("dejatest: cached"));
+
+    // Modifying `.dejatest.toml` during a scoped run prevents caching.
+    let orig_cfg = fs::read_to_string(repo.join(".dejatest.toml")).unwrap();
+    let mut_args = [
+        "--scope",
+        "backend",
+        "--",
+        "sh",
+        "-c",
+        "echo '# edited' >> .dejatest.toml; echo mut-cfg",
+    ];
+    assert_eq!(
+        String::from_utf8_lossy(&run_dejatest(repo, &mut_args).stdout),
+        "mut-cfg\n"
+    );
+    fs::write(repo.join(".dejatest.toml"), &orig_cfg).unwrap();
+    let after_mut_cfg = run_dejatest(repo, &mut_args);
+    assert!(!String::from_utf8_lossy(&after_mut_cfg.stderr).contains("dejatest: cached"));
+    fs::write(repo.join(".dejatest.toml"), &orig_cfg).unwrap();
+
+    // Retargeting an intermediate `--scope link/sub` symlink during execution prevents caching.
+    fs::create_dir_all(repo.join("base1/sub")).unwrap();
+    fs::create_dir_all(repo.join("base2/sub")).unwrap();
+    fs::write(repo.join("base1/sub/f"), "ONE\n").unwrap();
+    fs::write(repo.join("base2/sub/f"), "TWO\n").unwrap();
+    symlink(repo.join("base1"), repo.join("link")).unwrap();
+    let retarget = run_dejatest(
+        repo,
+        &[
+            "--scope",
+            "link/sub",
+            "--",
+            "sh",
+            "-c",
+            "ln -sfn base2 link && cat link/sub/f",
+        ],
+    );
+    assert_eq!(String::from_utf8_lossy(&retarget.stdout), "TWO\n");
+    let _ = fs::remove_file(repo.join("link"));
+    symlink(repo.join("base1"), repo.join("link")).unwrap();
+    let after_retarget = run_dejatest(
+        repo,
+        &["--scope", "link/sub", "--", "sh", "-c", "cat link/sub/f"],
+    );
+    assert_eq!(String::from_utf8_lossy(&after_retarget.stdout), "ONE\n");
+    assert!(!String::from_utf8_lossy(&after_retarget.stderr).contains("dejatest: cached"));
+    // Also verify the exact same command does not replay the dirty TWO output.
+    let same_cmd_after = run_dejatest(
+        repo,
+        &[
+            "--scope",
+            "link/sub",
+            "--",
+            "sh",
+            "-c",
+            "ln -sfn base2 link && cat link/sub/f",
+        ],
+    );
+    assert!(!String::from_utf8_lossy(&same_cmd_after.stderr).contains("dejatest: cached"));
+    let _ = fs::remove_file(repo.join("link"));
+    let _ = fs::remove_dir_all(repo.join("base1"));
+    let _ = fs::remove_dir_all(repo.join("base2"));
+
+    assert_excluded_exit_codes_and_errors(root, repo, counter);
+}
+
+fn assert_excluded_exit_codes_and_errors(root: &Path, repo: &Path, counter: &Path) {
+    // 5. `no_cache_exit_codes` prevents caching exit 4 and invalidates prior pass on `--fresh`.
+    let exit4_flag = root.join("exit4");
+    let exit4_script = format!(
+        "echo x >> '{}'; if [ -f '{}' ]; then echo usage-err >&2; exit 4; else echo pass; fi",
+        counter.display(),
+        exit4_flag.display()
+    );
+    assert_eq!(
+        run_dejatest(repo, &["--", "sh", "-c", &exit4_script])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(line_count(counter), 8);
+
+    fs::write(&exit4_flag, "1").unwrap();
+    assert_eq!(
+        run_dejatest(repo, &["--fresh", "--", "sh", "-c", &exit4_script])
+            .status
+            .code(),
+        Some(4)
+    );
+    assert_eq!(line_count(counter), 9);
+
+    // Neither the old pass nor the excluded exit 4 is cached now.
+    let repeat_exit4 = run_dejatest(repo, &["--", "sh", "-c", &exit4_script]);
+    assert_eq!(repeat_exit4.status.code(), Some(4));
+    assert!(!String::from_utf8_lossy(&repeat_exit4.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(counter), 10);
+
+    // 6. Filter that excludes the entire tree fails closed (runs uncached).
+    fs::write(repo.join(".dejatest.toml"), "ignore = [\"**\"]\n").unwrap();
+    let empty_tree = run_dejatest(repo, &["--", "sh", "-c", "echo empty-ok"]);
+    assert_eq!(empty_tree.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&empty_tree.stderr).contains("filtered tree is empty"));
+
+    // 7. Malformed `.dejatest.toml` falls back to running uncached with a clear warning.
+    fs::write(repo.join(".dejatest.toml"), "unknown_key = true\n").unwrap();
+    let bad_cfg = run_dejatest(repo, &["--", "sh", "-c", "echo still-runs"]);
+    assert_eq!(bad_cfg.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&bad_cfg.stdout), "still-runs\n");
+    assert!(String::from_utf8_lossy(&bad_cfg.stderr).contains("invalid .dejatest.toml"));
 }

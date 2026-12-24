@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -16,6 +16,16 @@ const GIT_REPO_ENV_VARS: &[&str] = &[
     "GIT_COMMON_DIR",
     "GIT_PREFIX",
 ];
+
+const GIT_PATHSPEC_ENV_VARS: &[&str] = &[
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+];
+
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TreeHash(String);
@@ -40,6 +50,11 @@ impl TreeHash {
         let len = self.0.len().min(7);
         &self.0[..len]
     }
+
+    #[must_use]
+    pub fn is_empty_tree(&self) -> bool {
+        self.0 == EMPTY_TREE_SHA1 || self.0 == EMPTY_TREE_SHA256
+    }
 }
 
 impl fmt::Display for TreeHash {
@@ -62,6 +77,7 @@ pub enum GitError {
     NotAGitRepo,
     NotInsideWorkTree,
     SparseCheckoutUnsupported,
+    EmptyFilteredTree,
     Spawn {
         command: &'static str,
         source: io::Error,
@@ -87,6 +103,9 @@ impl fmt::Display for GitError {
             Self::NotInsideWorkTree => f.write_str("not inside a git working tree"),
             Self::SparseCheckoutUnsupported => {
                 f.write_str("sparse-checkout worktrees are not supported for caching")
+            }
+            Self::EmptyFilteredTree => {
+                f.write_str("filtered tree is empty; check --scope and .dejatest.toml ignore rules")
             }
             Self::Spawn { command, source } => {
                 write!(f, "failed to spawn `{command}`: {source}")
@@ -114,6 +133,7 @@ impl std::error::Error for GitError {
             Self::NotAGitRepo
             | Self::NotInsideWorkTree
             | Self::SparseCheckoutUnsupported
+            | Self::EmptyFilteredTree
             | Self::CommandFailed { .. }
             | Self::InvalidOutput { .. } => None,
         }
@@ -268,6 +288,16 @@ impl GitRepo {
     }
 
     pub fn tree_hash(&self) -> Result<TreeHash, GitError> {
+        self.tree_hash_filtered(&[], &[])
+    }
+
+    /// Hash the working tree, optionally restricting to `scopes` (worktree-relative
+    /// literal paths) and excluding `ignores` (worktree-relative git glob pathspecs).
+    pub fn tree_hash_filtered(
+        &self,
+        scopes: &[PathBuf],
+        ignores: &[String],
+    ) -> Result<TreeHash, GitError> {
         let temp_dir = create_unique_temp_dir(&self.git_dir)?;
         let _guard = TempIndexDirGuard {
             dir: temp_dir.clone(),
@@ -276,27 +306,56 @@ impl GitRepo {
 
         // Seed the temp index from the real index so `git add -A` reuses git's
         // stat cache, preserving mtime so git's racy-clean check stays intact.
-        // If any entry carries `assume-unchanged` or `skip-worktree`, drop the
-        // seeded index so `git add -A` hashes the true on-disk working tree.
-        copy_index_preserving_mtime(&self.index_path, &temp_index)?;
-        if temp_index.exists() && self.index_has_hidden_flags(&temp_index)? {
-            let _ = fs::remove_file(&temp_index);
+        // If any entry carries `assume-unchanged` or `skip-worktree`, clear those
+        // flags in place (preserving tracked force-added entries and index mtime).
+        let orig_mtime = copy_index_preserving_mtime(&self.index_path, &temp_index)?;
+        if temp_index.exists() {
+            self.clear_hidden_index_flags(&temp_index, orig_mtime)?;
         }
 
-        let add_out = self
-            .git_with_temp_index(&temp_index)
-            .args(["add", "-A"])
-            .output()
-            .map_err(|source| GitError::Spawn {
-                command: "git add -A",
-                source,
-            })?;
+        // Run `git add -A` *before* pruning out-of-scope/ignored index entries so
+        // the seeded index's preserved mtime stays intact for git's racy-clean check.
+        // We scope `git add -A` only by literal `scopes` (never `:(exclude)` on
+        // `ignores`) so tracked and untracked files follow identical glob matching
+        // rules and `.gitignore` paths in `ignore` never trigger git errors.
+        let mut add_cmd = self.git_with_temp_index(&temp_index);
+        add_cmd.args(["add", "-A"]);
+        if !scopes.is_empty() {
+            add_cmd.arg("--");
+            for scope in scopes {
+                add_cmd.arg(pathspec_with_prefix(":(top,literal)", scope));
+            }
+        }
+        let add_out = add_cmd.output().map_err(|source| GitError::Spawn {
+            command: "git add -A",
+            source,
+        })?;
 
         if !add_out.status.success() {
             return Err(GitError::CommandFailed {
                 command: "git add -A",
                 stderr: String::from_utf8_lossy(&add_out.stderr).into_owned(),
             });
+        }
+
+        // Strip any seeded index entries outside `scopes` or matching `ignores`
+        // using `ls-files | update-index --force-remove` so partially staged files
+        // and submodules in the real index never fail interactive `git rm` checks.
+        if !scopes.is_empty() {
+            let mut pathspecs: Vec<OsString> = Vec::with_capacity(scopes.len() + 1);
+            pathspecs.push(OsString::from("."));
+            for scope in scopes {
+                pathspecs.push(pathspec_with_prefix(":(top,exclude,literal)", scope));
+            }
+            self.remove_matching_from_index(&temp_index, &pathspecs)?;
+        }
+
+        if !ignores.is_empty() {
+            let pathspecs: Vec<OsString> = ignores
+                .iter()
+                .map(|ig| OsString::from(format!(":(top,glob){ig}")))
+                .collect();
+            self.remove_matching_from_index(&temp_index, &pathspecs)?;
         }
 
         let tree_out = self
@@ -323,10 +382,82 @@ impl GitRepo {
             .trim()
             .to_string();
 
-        TreeHash::parse(raw_hash.clone()).ok_or_else(|| GitError::InvalidOutput {
+        let hash = TreeHash::parse(raw_hash.clone()).ok_or_else(|| GitError::InvalidOutput {
             command: "git write-tree",
             detail: format!("invalid tree hash `{raw_hash}`"),
-        })
+        })?;
+
+        if (!scopes.is_empty() || !ignores.is_empty()) && hash.is_empty_tree() {
+            return Err(GitError::EmptyFilteredTree);
+        }
+
+        Ok(hash)
+    }
+
+    fn remove_matching_from_index(
+        &self,
+        temp_index: &Path,
+        pathspecs: &[OsString],
+    ) -> Result<(), GitError> {
+        let mut ls_cmd = self.git_with_temp_index(temp_index);
+        ls_cmd.args(["ls-files", "-z", "--"]).args(pathspecs);
+        let ls_out = ls_cmd.output().map_err(|source| GitError::Spawn {
+            command: "git ls-files",
+            source,
+        })?;
+        if !ls_out.status.success() {
+            return Err(GitError::CommandFailed {
+                command: "git ls-files",
+                stderr: String::from_utf8_lossy(&ls_out.stderr).into_owned(),
+            });
+        }
+        if ls_out.stdout.is_empty() {
+            return Ok(());
+        }
+
+        let mut child = self
+            .git_with_temp_index(temp_index)
+            .args(["update-index", "--force-remove", "-z", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|source| GitError::Spawn {
+                command: "git update-index",
+                source,
+            })?;
+
+        // Feed paths in reverse sorted order so git removes from the tail of the
+        // index array in O(N) instead of O(N^2) memmoves on large monorepos.
+        let mut stdin = child.stdin.take().expect("stdin was piped");
+        let mut write_res = Ok(());
+        for path in ls_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .rev()
+        {
+            if let Err(err) = stdin.write_all(path).and_then(|()| stdin.write_all(b"\0")) {
+                write_res = Err(err);
+                break;
+            }
+        }
+        drop(stdin);
+        let out = child.wait_with_output().map_err(|source| GitError::Io {
+            context: "failed waiting for `git update-index`",
+            source,
+        })?;
+        if !out.status.success() {
+            return Err(GitError::CommandFailed {
+                command: "git update-index",
+                stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+            });
+        }
+        write_res.map_err(|source| GitError::Io {
+            context: "failed writing paths to `git update-index`",
+            source,
+        })?;
+        Ok(())
     }
 
     fn is_sparse_checkout(&self) -> Result<bool, GitError> {
@@ -362,7 +493,11 @@ impl GitRepo {
         Ok(out.stdout.trim_ascii() == b"true")
     }
 
-    fn index_has_hidden_flags(&self, temp_index: &Path) -> Result<bool, GitError> {
+    fn clear_hidden_index_flags(
+        &self,
+        temp_index: &Path,
+        orig_mtime: Option<SystemTime>,
+    ) -> Result<(), GitError> {
         let out = self
             .git_with_temp_index(temp_index)
             .args(["ls-files", "-v", "-z"])
@@ -379,19 +514,65 @@ impl GitRepo {
             });
         }
 
-        // `git ls-files -v -z` prefixes each NUL-terminated record with a single
-        // status byte: `S` marks skip-worktree and lowercase marks assume-unchanged.
-        let has_flags = out
-            .stdout
-            .split(|&b| b == 0)
-            .filter_map(|rec| rec.first().copied())
-            .any(|tag| tag == b'S' || tag.is_ascii_lowercase());
-        Ok(has_flags)
+        // `git ls-files -v -z` prefixes each NUL-terminated record with `<tag> `:
+        // `S` marks skip-worktree and lowercase marks assume-unchanged.
+        let mut flagged_paths = Vec::new();
+        for rec in out.stdout.split(|&b| b == 0) {
+            if rec.len() >= 2 && rec[1] == b' ' && (rec[0] == b'S' || rec[0].is_ascii_lowercase()) {
+                flagged_paths.extend_from_slice(&rec[2..]);
+                flagged_paths.push(0);
+            }
+        }
+        if flagged_paths.is_empty() {
+            return Ok(());
+        }
+
+        // `git update-index --stdin` only honors one bit-clearing flag per
+        // invocation, and `S` can mask `assume-unchanged` on the same entry, so
+        // clear both flags in separate passes over all flagged entries.
+        for flag in ["--no-assume-unchanged", "--no-skip-worktree"] {
+            let mut child = self
+                .git_with_temp_index(temp_index)
+                .args(["update-index", flag, "-z", "--stdin"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|source| GitError::Spawn {
+                    command: "git update-index",
+                    source,
+                })?;
+
+            let write_res = child
+                .stdin
+                .take()
+                .expect("stdin was piped")
+                .write_all(&flagged_paths);
+            let upd_out = child.wait_with_output().map_err(|source| GitError::Io {
+                context: "failed waiting for `git update-index`",
+                source,
+            })?;
+            if !upd_out.status.success() {
+                return Err(GitError::CommandFailed {
+                    command: "git update-index",
+                    stderr: String::from_utf8_lossy(&upd_out.stderr).into_owned(),
+                });
+            }
+            write_res.map_err(|source| GitError::Io {
+                context: "failed writing paths to `git update-index`",
+                source,
+            })?;
+        }
+
+        if let Some(mtime) = orig_mtime {
+            set_file_mtime(temp_index, mtime)?;
+        }
+        Ok(())
     }
 
     fn git_with_temp_index(&self, temp_index: &Path) -> Command {
         let mut cmd = Command::new("git");
-        for var in GIT_REPO_ENV_VARS {
+        for var in GIT_REPO_ENV_VARS.iter().chain(GIT_PATHSPEC_ENV_VARS) {
             cmd.env_remove(var);
         }
         cmd.args([
@@ -408,6 +589,12 @@ impl GitRepo {
         .env("GIT_INDEX_FILE", temp_index);
         cmd
     }
+}
+
+fn pathspec_with_prefix(prefix: &str, rel: &Path) -> OsString {
+    let mut spec = OsString::from(prefix);
+    spec.push(rel.as_os_str());
+    spec
 }
 
 fn create_unique_temp_dir(parent: &Path) -> Result<PathBuf, GitError> {
@@ -437,10 +624,10 @@ fn create_unique_temp_dir(parent: &Path) -> Result<PathBuf, GitError> {
     })
 }
 
-fn copy_index_preserving_mtime(src: &Path, dst: &Path) -> Result<(), GitError> {
+fn copy_index_preserving_mtime(src: &Path, dst: &Path) -> Result<Option<SystemTime>, GitError> {
     let meta = match fs::metadata(src) {
         Ok(m) => m,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(source) => {
             return Err(GitError::Io {
                 context: "failed to read git index metadata",
@@ -452,7 +639,7 @@ fn copy_index_preserving_mtime(src: &Path, dst: &Path) -> Result<(), GitError> {
 
     if let Err(source) = fs::copy(src, dst) {
         if source.kind() == io::ErrorKind::NotFound {
-            return Ok(());
+            return Ok(None);
         }
         return Err(GitError::Io {
             context: "failed to copy git index to temporary index",
@@ -461,17 +648,21 @@ fn copy_index_preserving_mtime(src: &Path, dst: &Path) -> Result<(), GitError> {
     }
 
     if let Some(mtime) = mtime {
-        File::options()
-            .write(true)
-            .open(dst)
-            .and_then(|f| f.set_modified(mtime))
-            .map_err(|source| GitError::Io {
-                context: "failed to preserve temporary git index mtime",
-                source,
-            })?;
+        set_file_mtime(dst, mtime)?;
     }
 
-    Ok(())
+    Ok(mtime)
+}
+
+fn set_file_mtime(path: &Path, mtime: SystemTime) -> Result<(), GitError> {
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(mtime))
+        .map_err(|source| GitError::Io {
+            context: "failed to preserve temporary git index mtime",
+            source,
+        })
 }
 
 fn split_git_lines(stdout: &[u8]) -> Vec<&[u8]> {
@@ -641,6 +832,9 @@ mod tests {
 
         // Real index is untouched and no temporary index dirs leak.
         assert_eq!(fs::read(&repo.index_path).unwrap(), real_index_before);
+
+        assert_filtered_tree_hashing(&repo_dir, &repo);
+
         let leftovers: Vec<_> = fs::read_dir(&repo.git_dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -696,5 +890,113 @@ mod tests {
             GitRepo::discover(&sparse_dir),
             Err(GitError::SparseCheckoutUnsupported)
         ));
+    }
+
+    fn assert_filtered_tree_hashing(repo_dir: &Path, repo: &GitRepo) {
+        fs::create_dir_all(repo_dir.join("docs")).unwrap();
+        fs::create_dir_all(repo_dir.join("apps/[id]")).unwrap();
+        fs::create_dir_all(repo_dir.join("backend")).unwrap();
+        fs::create_dir_all(repo_dir.join("src/sub")).unwrap();
+        fs::write(repo_dir.join("README.md"), "r1\n").unwrap();
+        fs::write(repo_dir.join("docs/guide.txt"), "d1\n").unwrap();
+        fs::write(repo_dir.join("apps/[id]/page.ts"), "p1\n").unwrap();
+        fs::write(repo_dir.join("backend/app.py"), "b1\n").unwrap();
+        fs::write(repo_dir.join("backend/notes.md"), "m1\n").unwrap();
+        fs::write(repo_dir.join("src/top.txt"), "top1\n").unwrap();
+        fs::write(repo_dir.join("src/sub/a.txt"), "deep1\n").unwrap();
+        // Existing gitignored file also listed in `ignore` must not break hashing.
+        fs::write(repo_dir.join("debug.log"), "ignored\n").unwrap();
+
+        let ignores = vec![
+            "docs/**".to_string(),
+            "**/*.md".to_string(),
+            "src/*".to_string(),
+            "debug.log".to_string(),
+        ];
+        let h_ignored_1 = repo.tree_hash_filtered(&[], &ignores).unwrap();
+        fs::write(repo_dir.join("docs/guide.txt"), "d2\n").unwrap();
+        fs::write(repo_dir.join("README.md"), "r2\n").unwrap();
+        fs::write(repo_dir.join("backend/notes.md"), "m2\n").unwrap();
+        fs::write(repo_dir.join("src/top.txt"), "top2\n").unwrap();
+        assert_eq!(
+            repo.tree_hash_filtered(&[], &ignores).unwrap(),
+            h_ignored_1,
+            "ignored paths must not affect filtered hash"
+        );
+
+        // `src/*` must NOT omit untracked `src/sub/a.txt` (both normal & assume-unchanged index).
+        fs::write(repo_dir.join("src/sub/a.txt"), "deep2\n").unwrap();
+        let h_deep = repo.tree_hash_filtered(&[], &ignores).unwrap();
+        assert_ne!(
+            h_deep, h_ignored_1,
+            "untracked nested file under src/* must still invalidate"
+        );
+        run_git(repo_dir, &["update-index", "--assume-unchanged", "app.txt"]);
+        fs::write(repo_dir.join("src/sub/a.txt"), "deep3\n").unwrap();
+        assert_ne!(
+            repo.tree_hash_filtered(&[], &ignores).unwrap(),
+            h_deep,
+            "assume-unchanged fallback must preserve src/* semantics"
+        );
+        run_git(
+            repo_dir,
+            &["update-index", "--no-assume-unchanged", "app.txt"],
+        );
+
+        // Partially staged file outside scope must not fail filtered hashing.
+        fs::write(repo_dir.join("app.txt"), "staged\n").unwrap();
+        run_git(repo_dir, &["add", "app.txt"]);
+        fs::write(repo_dir.join("app.txt"), "worktree-newer\n").unwrap();
+
+        let scopes = vec![PathBuf::from("apps/[id]"), PathBuf::from("backend")];
+        let h_scoped_1 = repo.tree_hash_filtered(&scopes, &ignores).unwrap();
+        fs::write(repo_dir.join("app.txt"), "outside-scope\n").unwrap();
+        assert_eq!(
+            repo.tree_hash_filtered(&scopes, &ignores).unwrap(),
+            h_scoped_1,
+            "out-of-scope edit must not affect scoped hash"
+        );
+        fs::write(repo_dir.join("apps/[id]/page.ts"), "p2\n").unwrap();
+        assert_ne!(
+            repo.tree_hash_filtered(&scopes, &ignores).unwrap(),
+            h_scoped_1,
+            "in-scope edit with literal pathspec brackets must invalidate hash"
+        );
+
+        // Force-added tracked file matching `.gitignore` must stay tracked even
+        // when an unrelated file has `assume-unchanged`.
+        fs::write(repo_dir.join("backend/tracked.log"), "log1\n").unwrap();
+        run_git(repo_dir, &["add", "-f", "backend/tracked.log"]);
+        run_git(repo_dir, &["update-index", "--assume-unchanged", "app.txt"]);
+        let h_forced_1 = repo
+            .tree_hash_filtered(&[PathBuf::from("backend")], &[])
+            .unwrap();
+        fs::write(repo_dir.join("backend/tracked.log"), "log2\n").unwrap();
+        assert_ne!(
+            repo.tree_hash_filtered(&[PathBuf::from("backend")], &[])
+                .unwrap(),
+            h_forced_1,
+            "tracked force-added file matching .gitignore must invalidate under assume-unchanged"
+        );
+        run_git(
+            repo_dir,
+            &["update-index", "--no-assume-unchanged", "app.txt"],
+        );
+        run_git(repo_dir, &["rm", "-f", "--cached", "backend/tracked.log"]);
+
+        // Filters excluding everything must fail closed with EmptyFilteredTree.
+        assert!(matches!(
+            repo.tree_hash_filtered(&[], &["**".to_string()]),
+            Err(GitError::EmptyFilteredTree)
+        ));
+
+        // Restore working tree and real index state we touched.
+        fs::write(repo_dir.join("app.txt"), "v1\n").unwrap();
+        run_git(repo_dir, &["add", "app.txt"]);
+        let _ = fs::remove_file(repo_dir.join("README.md"));
+        let _ = fs::remove_dir_all(repo_dir.join("docs"));
+        let _ = fs::remove_dir_all(repo_dir.join("apps"));
+        let _ = fs::remove_dir_all(repo_dir.join("backend"));
+        let _ = fs::remove_dir_all(repo_dir.join("src"));
     }
 }

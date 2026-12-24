@@ -35,7 +35,7 @@ impl From<RunOutcome> for EventOutcome {
             RunOutcome::DirtyTree => Self::Dirty,
             RunOutcome::Interrupted => Self::Interrupted,
             RunOutcome::Truncated => Self::Truncated,
-            RunOutcome::Uncached => Self::Uncached,
+            RunOutcome::ExcludedExitCode | RunOutcome::Uncached => Self::Uncached,
         }
     }
 }

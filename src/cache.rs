@@ -11,10 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::config::{RepoConfig, hash_extra_files, hash_in_repo_program, resolve_scopes};
 use crate::git::{GitRepo, TreeHash};
-use crate::key::{
-    CacheKey, CacheKeyInput, ProgramIdentity, collect_default_env, resolve_program_for_key,
-};
+use crate::key::{CacheKey, CacheKeyInput, ProgramIdentity, collect_env, resolve_program_for_key};
 use crate::runner::{
     ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError, run_command,
     run_command_with_sinks,
@@ -131,6 +130,7 @@ pub enum RunOutcome {
     DirtyTree,
     Interrupted,
     Truncated,
+    ExcludedExitCode,
     Uncached,
 }
 
@@ -462,13 +462,22 @@ pub const DISABLE_ENV_VAR: &str = "DEJATEST_DISABLE";
 #[derive(Debug, Clone, Default)]
 pub struct RunOptions {
     pub fresh: bool,
+    pub scopes: Vec<OsString>,
+}
+
+struct RunSnapshot {
+    tree: TreeHash,
+    config: RepoConfig,
+    config_sha256: Option<String>,
+    key: CacheKey,
 }
 
 /// Execute `command` in `cwd` using the repository's shared worktree cache.
 ///
 /// Falls back to running `command` directly uncached when disabled via
 /// `DEJATEST_DISABLE`, nested inside a `dejatest` run (`DEJATEST_ACTIVE`),
-/// outside a supported git repo, or when the cache directory is not writable.
+/// outside a supported git repo, on invalid `.dejatest.toml`/`--scope`, or
+/// when the cache directory is not writable.
 pub fn execute_cached(
     command: &[OsString],
     cwd: &Path,
@@ -487,49 +496,76 @@ pub fn execute_cached(
         }
     };
 
-    let env_snapshot = collect_default_env();
     let store = CacheStore::for_common_dir(&repo.common_dir);
     let event_log = EventLog::for_common_dir(&repo.common_dir);
 
-    let compute_state = || -> Result<(TreeHash, CacheKey), String> {
-        let tree = repo.tree_hash().map_err(|e| e.to_string())?;
+    let compute_state = || -> Result<RunSnapshot, String> {
+        let loaded = RepoConfig::load(&repo.work_tree).map_err(|e| e.to_string())?;
+        let scopes = resolve_scopes(&options.scopes, &repo).map_err(|e| e.to_string())?;
+        let tree = repo
+            .tree_hash_filtered(&scopes, &loaded.config.ignore)
+            .map_err(|e| e.to_string())?;
+        let extra_files_hash =
+            hash_extra_files(&repo.work_tree, &loaded.config.files).map_err(|e| e.to_string())?;
+        let env_snapshot = collect_env(&loaded.config.env);
         let resolved_program: Option<ProgramIdentity> = command
             .first()
             .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree));
+        let filtered = !scopes.is_empty() || !loaded.config.ignore.is_empty();
+        let program_canonical_rel = resolved_program
+            .as_ref()
+            .filter(|p| filtered && p.canonical.is_relative())
+            .map(|p| p.canonical.clone());
+        let program_content_hash = match &program_canonical_rel {
+            Some(rel) => hash_in_repo_program(&repo.work_tree, rel).map_err(|e| e.to_string())?,
+            None => None,
+        };
         let key = CacheKey::compute(CacheKeyInput {
             tree_hash: &tree,
             rel_cwd: &repo.rel_cwd,
             command,
             resolved_program: resolved_program.as_ref(),
-            env: env_snapshot.clone(),
+            env: env_snapshot,
+            scopes: &scopes,
+            ignores: &loaded.config.ignore,
+            extra_files_hash: extra_files_hash.as_deref(),
+            program_content_hash: program_content_hash.as_deref(),
+            no_cache_exit_codes: &loaded.config.no_cache_exit_codes,
         });
-        Ok((tree, key))
+        Ok(RunSnapshot {
+            tree,
+            config: loaded.config,
+            config_sha256: loaded.raw_sha256,
+            key,
+        })
     };
 
-    let (mut lock, tree_before, key) = match prepare_locked_run(&store, fresh, &compute_state) {
+    let (mut lock, snapshot) = match prepare_locked_run(&store, fresh, &compute_state) {
         LockStep::Hit(entry) => {
             return replay_and_log(&event_log, command, &entry);
         }
         LockStep::Uncached(reason) => {
             return run_uncached_logged(&event_log, command, cwd, reason.as_deref());
         }
-        LockStep::Run { lock, tree, key } => (lock, tree, key),
+        LockStep::Run { lock, snapshot } => (lock, snapshot),
     };
 
     let res = run_command(command, cwd)?;
     let outcome = finalize_run_storage(
-        &repo,
         &store,
-        &key,
-        &tree_before,
+        &snapshot,
+        &compute_state,
         fresh,
         res.exit_code,
         res.duration,
         res.interrupted,
         res.output,
     );
-    let uncacheable = matches!(outcome, RunOutcome::DirtyTree | RunOutcome::Truncated);
-    set_lock_uncacheable_marker(&mut lock, uncacheable.then_some(&key));
+    let uncacheable = matches!(
+        outcome,
+        RunOutcome::DirtyTree | RunOutcome::Truncated | RunOutcome::ExcludedExitCode
+    );
+    set_lock_uncacheable_marker(&mut lock, uncacheable.then_some(&snapshot.key));
     drop(lock);
 
     let report = CachedRunReport {
@@ -545,11 +581,7 @@ pub fn execute_cached(
 enum LockStep {
     Hit(CacheEntry),
     Uncached(Option<String>),
-    Run {
-        lock: File,
-        tree: TreeHash,
-        key: CacheKey,
-    },
+    Run { lock: File, snapshot: RunSnapshot },
 }
 
 /// Convert a process exit code to [`ExitCode`], mapping values outside `0..=255`
@@ -589,66 +621,64 @@ pub fn execute_cached_to_exit_code(
 fn prepare_locked_run(
     store: &CacheStore,
     fresh: bool,
-    compute_state: &impl Fn() -> Result<(TreeHash, CacheKey), String>,
+    compute_state: &impl Fn() -> Result<RunSnapshot, String>,
 ) -> LockStep {
-    let (mut tree_before, mut key) = match compute_state() {
-        Ok(pair) => pair,
+    let mut snapshot = match compute_state() {
+        Ok(s) => s,
         Err(err) => return LockStep::Uncached(Some(err)),
     };
 
     for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
         // Fast path: serve existing entry without touching the lock.
-        if !fresh && let Some(entry) = store.load(&key) {
+        if !fresh && let Some(entry) = store.load(&snapshot.key) {
             return LockStep::Hit(entry);
         }
 
         // Serialize concurrent identical misses via advisory stripe lock.
-        let (mut lock, waited) = match store.acquire_lock(&key, &tree_before, io::stderr()) {
-            Ok(pair) => pair,
-            Err(err) => return LockStep::Uncached(Some(err.to_string())),
-        };
+        let (mut lock, waited) =
+            match store.acquire_lock(&snapshot.key, &snapshot.tree, io::stderr()) {
+                Ok(pair) => pair,
+                Err(err) => return LockStep::Uncached(Some(err.to_string())),
+            };
 
         if waited {
-            // Re-hash and re-resolve executable identity after waiting in case
-            // files or symlinks changed while blocked on another agent's run.
-            let (tree_now, key_now) = match compute_state() {
-                Ok(pair) => pair,
+            // Re-hash and re-resolve config, files, and executable identity after
+            // waiting in case inputs changed while blocked on another agent's run.
+            let next_snapshot = match compute_state() {
+                Ok(s) => s,
                 Err(err) => {
                     drop(lock);
                     return LockStep::Uncached(Some(err));
                 }
             };
-            if key_now != key {
+            if next_snapshot.key != snapshot.key {
                 drop(lock);
-                tree_before = tree_now;
-                key = key_now;
+                snapshot = next_snapshot;
                 if attempt + 1 == MAX_KEY_RECOMPUTE_ATTEMPTS {
                     return LockStep::Uncached(None);
                 }
                 continue;
             }
+            snapshot = next_snapshot;
         }
 
         // Re-check after acquiring the lock: another agent may have just stored it.
-        if !fresh && let Some(entry) = store.load(&key) {
+        if !fresh && let Some(entry) = store.load(&snapshot.key) {
             drop(lock);
             return LockStep::Hit(entry);
         }
 
         // If the previous holder of this exact key marked it uncacheable
-        // (dirty tree or truncated output), drop the lock and run uncached so
-        // parallel agents do not serialize uncacheable suites. For stripe
-        // collisions or interrupted holders, keep the lock and lead the run.
-        if waited && !fresh && lock_marked_uncacheable(&mut lock, &key) {
+        // (dirty tree, truncated output, or excluded exit code), drop the lock
+        // and run uncached so parallel agents do not serialize uncacheable
+        // suites. For stripe collisions or interrupted holders, keep the lock
+        // and lead the run.
+        if waited && !fresh && lock_marked_uncacheable(&mut lock, &snapshot.key) {
             drop(lock);
             return LockStep::Uncached(None);
         }
 
-        return LockStep::Run {
-            lock,
-            tree: tree_before,
-            key,
-        };
+        return LockStep::Run { lock, snapshot };
     }
 
     LockStep::Uncached(None)
@@ -723,10 +753,9 @@ fn invalidate_stale_entry(store: &CacheStore, key: &CacheKey) {
 
 #[allow(clippy::too_many_arguments)]
 fn finalize_run_storage(
-    repo: &GitRepo,
     store: &CacheStore,
-    key: &CacheKey,
-    tree_before: &TreeHash,
+    snapshot: &RunSnapshot,
+    compute_state: &impl Fn() -> Result<RunSnapshot, String>,
     fresh: bool,
     exit_code: i32,
     duration: Duration,
@@ -736,39 +765,49 @@ fn finalize_run_storage(
     if interrupted {
         return RunOutcome::Interrupted;
     }
+    if snapshot.config.no_cache_exit_codes.contains(&exit_code) {
+        if fresh {
+            invalidate_stale_entry(store, &snapshot.key);
+        }
+        return RunOutcome::ExcludedExitCode;
+    }
     if output.is_truncated() {
         if fresh {
-            invalidate_stale_entry(store, key);
+            invalidate_stale_entry(store, &snapshot.key);
         }
         return RunOutcome::Truncated;
     }
 
-    match repo.tree_hash() {
-        Ok(tree_after) if tree_after == *tree_before => {
-            let entry = CacheEntry::from_run(tree_before, exit_code, duration, output);
-            match store.store(key, &entry) {
-                Ok(()) => {
-                    if fresh {
-                        RunOutcome::FreshStored
-                    } else {
-                        RunOutcome::MissStored
-                    }
-                }
-                Err(err) => {
-                    let _ = writeln!(io::stderr(), "dejatest: warning: {err}");
-                    if fresh {
-                        invalidate_stale_entry(store, key);
-                    }
-                    RunOutcome::Uncached
+    // Recompute the full snapshot (re-resolving scopes, symlinks, executable
+    // identity, config, tree, and extra files) so any mid-run mutation prevents
+    // storing a mismatched result.
+    let unchanged = compute_state().is_ok_and(|after| {
+        after.key == snapshot.key && after.config_sha256 == snapshot.config_sha256
+    });
+
+    if unchanged {
+        let entry = CacheEntry::from_run(&snapshot.tree, exit_code, duration, output);
+        match store.store(&snapshot.key, &entry) {
+            Ok(()) => {
+                if fresh {
+                    RunOutcome::FreshStored
+                } else {
+                    RunOutcome::MissStored
                 }
             }
-        }
-        _ => {
-            if fresh {
-                invalidate_stale_entry(store, key);
+            Err(err) => {
+                let _ = writeln!(io::stderr(), "dejatest: warning: {err}");
+                if fresh {
+                    invalidate_stale_entry(store, &snapshot.key);
+                }
+                RunOutcome::Uncached
             }
-            RunOutcome::DirtyTree
         }
+    } else {
+        if fresh {
+            invalidate_stale_entry(store, &snapshot.key);
+        }
+        RunOutcome::DirtyTree
     }
 }
 
@@ -918,6 +957,11 @@ mod tests {
             command: &[OsString::from("mix"), OsString::from("test")],
             resolved_program: None,
             env: vec![],
+            scopes: &[],
+            ignores: &[],
+            extra_files_hash: None,
+            program_content_hash: None,
+            no_cache_exit_codes: &[],
         })
     }
 
