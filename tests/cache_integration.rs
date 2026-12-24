@@ -328,6 +328,15 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     let stats_outside = run_dejatest(root, &["stats"]);
     assert_ne!(stats_outside.status.code(), Some(0));
 
+    // `dejatest setup` prints embedded agent setup instructions even outside a git repo.
+    let setup_out = run_dejatest(root, &["setup"]);
+    assert_eq!(setup_out.status.code(), Some(0));
+    let setup_text = String::from_utf8_lossy(&setup_out.stdout);
+    assert!(
+        setup_text.contains("Setting up dejatest") && setup_text.contains("DEJATEST_VERBOSE=1"),
+        "setup={setup_text}"
+    );
+
     // Env overrides: `DEJATEST_DISABLE=1` bypasses without overwriting (and wins
     // over `DEJATEST_FRESH=1`); `DEJATEST_FRESH=1` reruns and replaces the entry.
     let env_flag = root.join("env_v2");

@@ -8,6 +8,8 @@ use dejatest::cli::{Action, Cli};
 use dejatest::git::GitRepo;
 use dejatest::stats::{EventLog, StatsSummary};
 
+const SETUP_INSTRUCTIONS: &str = include_str!("../SETUP.md");
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let action = match cli.into_action() {
@@ -18,24 +20,17 @@ fn main() -> ExitCode {
         }
     };
 
-    let cwd = match env::current_dir() {
-        Ok(cwd) => cwd,
-        Err(err) => {
-            let _ = writeln!(
-                io::stderr(),
-                "dejatest: failed to determine current directory: {err}"
-            );
-            return ExitCode::from(1);
-        }
-    };
-
     match action {
+        Action::Setup => run_setup(),
         Action::Run {
             fresh,
             verbose,
             scopes,
             command,
         } => {
+            let Some(cwd) = current_dir_or_report() else {
+                return ExitCode::from(1);
+            };
             let options = RunOptions {
                 fresh,
                 verbose,
@@ -43,8 +38,40 @@ fn main() -> ExitCode {
             };
             execute_cached_to_exit_code(&command, &cwd, &options)
         }
-        Action::Stats => run_stats(&cwd),
+        Action::Stats => {
+            let Some(cwd) = current_dir_or_report() else {
+                return ExitCode::from(1);
+            };
+            run_stats(&cwd)
+        }
     }
+}
+
+fn current_dir_or_report() -> Option<std::path::PathBuf> {
+    match env::current_dir() {
+        Ok(cwd) => Some(cwd),
+        Err(err) => {
+            let _ = writeln!(
+                io::stderr(),
+                "dejatest: failed to determine current directory: {err}"
+            );
+            None
+        }
+    }
+}
+
+fn run_setup() -> ExitCode {
+    let mut stdout = io::stdout();
+    if let Err(err) = stdout.write_all(SETUP_INSTRUCTIONS.as_bytes())
+        && err.kind() != io::ErrorKind::BrokenPipe
+    {
+        let _ = writeln!(
+            io::stderr(),
+            "dejatest: failed to write setup instructions: {err}"
+        );
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
 }
 
 fn run_stats(cwd: &std::path::Path) -> ExitCode {

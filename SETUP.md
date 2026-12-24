@@ -1,0 +1,71 @@
+# Setting up dejatest
+
+Follow these steps to configure `dejatest` in this repository.
+
+## 1. Ask local-only vs shared repo
+
+Before editing any files, ask the user which setup they want:
+
+- **Local-only** — touches zero tracked files (best for shared team or open-source repos where only you use `dejatest`).
+- **Shared repo** — commits `.dejatest.toml` and wraps the repo's test entrypoints for everyone.
+
+## 2. Inspect the repository
+
+Check how tests are run here (`Makefile`, `justfile`, `package.json`, `pyproject.toml`, `mix.exs`, CI workflows) and note:
+
+- The main test commands (and any wrapper scripts or pre-commit hooks).
+- Environment variables tests depend on (beyond built-ins like `CI`, `MIX_ENV`, `MIX_TEST_PARTITION`, `NODE_ENV`, `PYTEST_ADDOPTS`, `RUSTFLAGS`).
+- Gitignored regular files tests read (such as `.env` or local test configs).
+- Non-code paths that **no test reads** (verify before ignoring — some repos read `docs/` fixtures in tests).
+
+## 3. Add config (only if needed)
+
+Zero config is required if the defaults already work. If you need custom inputs, create a small TOML file:
+
+- **Local-only:** `<git-common-dir>/dejatest/config.toml` (find `<git-common-dir>` via `git rev-parse --git-common-dir`; shared across all worktrees and invisible to git).
+- **Shared repo:** `.dejatest.toml` at the repository root.
+
+Supported fields (all optional):
+
+```toml
+env = ["DB_URL", "APP_*"]        # extra env vars or `*` globs in the cache key
+files = [".env"]                 # repo-relative gitignored regular files (not directories)
+ignore = ["docs/", "**/*.md"]    # repo-relative globs excluded from the tree hash
+max_age = "24h"                  # optional expiry (s, m, h, d) for date-sensitive tests
+```
+
+## 4. Wire up test commands
+
+- **Local-only:** put a brief note in a repo-specific, gitignored local agent instruction file (for example `CLAUDE.local.md`, and add it to `.git/info/exclude` so git ignores it without modifying `.gitignore`) telling agents to run tests through `dejatest -- ...`.
+- **Shared repo:** wrap the repo's test entrypoints with a fallback when `dejatest` is not installed (for example `if command -v dejatest >/dev/null 2>&1; then dejatest -- <cmd>; else <cmd>; fi`, never `dejatest -- <cmd> || <cmd>`), and add a brief note in `AGENTS.md` / `CLAUDE.md` for ad-hoc test runs.
+
+Guidelines:
+
+- Do not double-wrap an entrypoint that already calls `dejatest`.
+- Only use repeatable `--scope <path>` if you include **every** input the tests read (shared libraries, root config, lockfiles). If unsure, omit `--scope`.
+- Keep env vars consistent between ad-hoc runs and wrapper scripts (for example `MIX_ENV=test`) so they share cache entries.
+- Do not wrap watch/interactive modes, stateful flags like `--lf`, or runs whose written files are needed afterwards (coverage reports, JUnit XML, build artifacts).
+- `dejatest` only sees git-visible files plus configured `files` and `env` — not live external services/APIs, clocks, uncommitted submodule edits, or gitignored dependency folders (`node_modules`, `.venv`). Skip caching suites whose results depend on those (or use `max_age` where appropriate).
+- `dejatest` caches passing runs (exit 0) only; failures are never stored.
+
+## 5. Verify a real cache hit
+
+Run the test command twice:
+
+- If you wrapped a shared entrypoint (such as `make test`), invoke that entrypoint **directly** (do not prefix it with `dejatest --`):
+  ```sh
+  DEJATEST_FRESH=1 DEJATEST_VERBOSE=1 <entrypoint>
+  DEJATEST_VERBOSE=1 <entrypoint>
+  ```
+- For an unwrapped / ad-hoc command:
+  ```sh
+  DEJATEST_FRESH=1 DEJATEST_VERBOSE=1 dejatest -- <test command>
+  DEJATEST_VERBOSE=1 dejatest -- <test command>
+  ```
+
+Confirm:
+
+1. The first run passes and prints `dejatest: stored (...)`.
+2. The second run prints `dejatest: cached (...)` and skips execution.
+3. The printed `env` / `cwd` / `scope` context matches how agents and scripts will run it.
+4. If the first run reports `dirty tree: ...`, inspect the listed paths: prevent commands from rewriting tracked files (such as lockfiles), or ignore stray generated files that are not test inputs, then re-verify.

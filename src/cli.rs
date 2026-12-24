@@ -36,6 +36,8 @@ pub struct Cli {
 pub enum Command {
     /// Show cache hit rate and time saved for this repository
     Stats,
+    /// Print setup instructions for a coding agent
+    Setup,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -47,6 +49,7 @@ pub enum Action {
         command: Vec<OsString>,
     },
     Stats,
+    Setup,
 }
 
 impl Cli {
@@ -54,6 +57,7 @@ impl Cli {
         if let Some(subcommand) = self.subcommand {
             return Ok(match subcommand {
                 Command::Stats => Action::Stats,
+                Command::Setup => Action::Setup,
             });
         }
 
@@ -141,6 +145,7 @@ mod tests {
                 run_action(false, false, &[], &["echo", ""]),
             ),
             ("stats subcommand", &["dejatest", "stats"], Action::Stats),
+            ("setup subcommand", &["dejatest", "setup"], Action::Setup),
         ];
 
         for (name, argv, expected) in cases {
@@ -190,6 +195,7 @@ mod tests {
                 "fresh with subcommand fails",
                 &["dejatest", "--fresh", "stats"],
             ),
+            ("fresh with setup fails", &["dejatest", "--fresh", "setup"]),
             (
                 "verbose with subcommand fails",
                 &["dejatest", "--verbose", "stats"],
