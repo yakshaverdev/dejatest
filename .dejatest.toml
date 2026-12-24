@@ -1,0 +1,13 @@
+# Include Rust/Cargo toolchain and flag overrides that bypass the rustup proxy binary stat.
+env = [
+  "RUSTUP_TOOLCHAIN",
+  "RUSTC",
+  "RUSTC_*",
+  "RUSTFMT",
+  "CARGO_BUILD_*",
+  "CARGO_ENCODED_RUSTFLAGS",
+]
+
+# Ignore non-code files that no test reads.
+# Keep `SETUP.md` in the hash because `src/main.rs` embeds it via `include_str!`.
+ignore = ["*.md", "!SETUP.md", "LICENSE", ".github/"]
