@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::git::TreeHash;
 
-const KEY_VERSION: &[u8] = b"dejatest-key-v3";
+const KEY_VERSION: &[u8] = b"dejatest-key-v4";
 
 pub(crate) const INTERNAL_CONTROL_ENV_VARS: &[&str] = &[
     "DEJATEST_ACTIVE",
@@ -83,7 +83,6 @@ pub struct CacheKeyInput<'a> {
     pub ignores: &'a [String],
     pub extra_files_hash: Option<&'a str>,
     pub program_content_hash: Option<&'a str>,
-    pub no_cache_exit_codes: &'a [i32],
 }
 
 impl CacheKey {
@@ -153,11 +152,6 @@ impl CacheKey {
                 update_bytes(&mut hasher, digest.as_bytes());
             }
             None => hasher.update([0u8]),
-        }
-
-        update_len(&mut hasher, input.no_cache_exit_codes.len());
-        for code in input.no_cache_exit_codes {
-            hasher.update(code.to_le_bytes());
         }
 
         let digest = hasher.finalize();
@@ -405,7 +399,6 @@ mod tests {
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
-            no_cache_exit_codes: &[],
         })
     }
 
@@ -518,7 +511,6 @@ mod tests {
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
-            no_cache_exit_codes: &[],
         };
         let cases = [
             (
@@ -553,13 +545,6 @@ mod tests {
                 "program content hash",
                 CacheKeyInput {
                     program_content_hash: Some("cafebabe"),
-                    ..mk()
-                },
-            ),
-            (
-                "no_cache_exit_codes",
-                CacheKeyInput {
-                    no_cache_exit_codes: &[4],
                     ..mk()
                 },
             ),

@@ -34,7 +34,6 @@ pub struct RepoConfig {
     pub env: Vec<String>,
     pub files: Vec<PathBuf>,
     pub ignore: Vec<String>,
-    pub no_cache_exit_codes: Vec<i32>,
     pub max_age: Option<Duration>,
 }
 
@@ -73,8 +72,6 @@ struct RawRepoConfig {
     files: Vec<String>,
     #[serde(default)]
     ignore: Vec<String>,
-    #[serde(default)]
-    no_cache_exit_codes: Vec<i32>,
     #[serde(default)]
     max_age: Option<String>,
 }
@@ -258,11 +255,6 @@ fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, Conf
         });
     }
     let ignore: BTreeSet<String> = repo.ignore.into_iter().chain(local.ignore).collect();
-    let no_cache_exit_codes: BTreeSet<i32> = repo
-        .no_cache_exit_codes
-        .into_iter()
-        .chain(local.no_cache_exit_codes)
-        .collect();
     let max_age = match (repo.max_age, local.max_age) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
@@ -272,7 +264,6 @@ fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, Conf
         env: env.into_iter().collect(),
         files: files.into_iter().collect(),
         ignore: ignore.into_iter().collect(),
-        no_cache_exit_codes: no_cache_exit_codes.into_iter().collect(),
         max_age,
     })
 }
@@ -304,19 +295,6 @@ fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoCo
         ignore_set.insert(norm);
     }
 
-    let mut exit_set = BTreeSet::new();
-    for code in raw.no_cache_exit_codes {
-        if !(0..=255).contains(&code) {
-            return Err(ConfigError::InvalidField {
-                label,
-                field: "no_cache_exit_codes",
-                value: code.to_string(),
-                reason: "exit code must be between 0 and 255",
-            });
-        }
-        exit_set.insert(code);
-    }
-
     let max_age = match raw.max_age {
         Some(raw_age) => Some(parse_max_age(&raw_age, label)?),
         None => None,
@@ -326,7 +304,6 @@ fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoCo
         env: env_set.into_iter().collect(),
         files: files_set.into_iter().collect(),
         ignore: ignore_set.into_iter().collect(),
-        no_cache_exit_codes: exit_set.into_iter().collect(),
         max_age,
     })
 }
@@ -924,7 +901,6 @@ mod tests {
 env = ["REDIS_URL", "DB_URL", "DB_URL", "DATASETS_**"]
 files = ["./.env", "sub/local.env", ".env"]
 ignore = ["./docs/", "**/*.md", "docs/"]
-no_cache_exit_codes = [4, 2, 4]
 max_age = "24h"
 "#,
         )
@@ -939,7 +915,6 @@ max_age = "24h"
             vec![PathBuf::from(".env"), PathBuf::from("sub/local.env")]
         );
         assert_eq!(loaded.config.ignore, vec!["**/*.md", "docs/**"]);
-        assert_eq!(loaded.config.no_cache_exit_codes, vec![2, 4]);
         assert_eq!(loaded.config.max_age, Some(Duration::from_secs(24 * 3_600)));
 
         // Personal local config in `<common_dir>/dejatest/config.toml` merges with repo config.
@@ -951,7 +926,6 @@ max_age = "24h"
 env = ["API_KEY", "DB_URL"]
 files = [".env.local"]
 ignore = ["notes/"]
-no_cache_exit_codes = [5]
 max_age = "30m"
 "#,
         )
@@ -972,7 +946,6 @@ max_age = "30m"
             ]
         );
         assert_eq!(merged.config.ignore, vec!["**/*.md", "docs/**", "notes/**"]);
-        assert_eq!(merged.config.no_cache_exit_codes, vec![2, 4, 5]);
         assert_eq!(
             merged.config.max_age,
             Some(Duration::from_secs(30 * 60)),
@@ -1004,8 +977,6 @@ max_age = "30m"
             ("pathspec magic", r#"ignore = [":(icase)docs"]"#),
             ("absolute ignore", r#"ignore = ["/docs"]"#),
             ("escaping ignore", r#"ignore = ["../docs"]"#),
-            ("negative exit code", "no_cache_exit_codes = [-1]"),
-            ("exit code > 255", "no_cache_exit_codes = [256]"),
             ("empty max_age", r#"max_age = """#),
             ("zero max_age", r#"max_age = "0h""#),
             ("unitless max_age", r#"max_age = "60""#),

@@ -20,6 +20,7 @@ pub enum EventOutcome {
     Hit,
     Miss,
     Fresh,
+    Failed,
     Dirty,
     Interrupted,
     Truncated,
@@ -32,10 +33,11 @@ impl From<RunOutcome> for EventOutcome {
             RunOutcome::Hit => Self::Hit,
             RunOutcome::MissStored => Self::Miss,
             RunOutcome::FreshStored => Self::Fresh,
+            RunOutcome::Failed => Self::Failed,
             RunOutcome::DirtyTree => Self::Dirty,
             RunOutcome::Interrupted => Self::Interrupted,
             RunOutcome::Truncated => Self::Truncated,
-            RunOutcome::ExcludedExitCode | RunOutcome::Uncached => Self::Uncached,
+            RunOutcome::Uncached => Self::Uncached,
         }
     }
 }
@@ -265,6 +267,7 @@ pub struct StatsSummary {
     pub hits: u64,
     pub misses: u64,
     pub fresh: u64,
+    pub failed: u64,
     pub dirty: u64,
     pub interrupted: u64,
     pub truncated: u64,
@@ -281,6 +284,7 @@ impl StatsSummary {
         let mut hits = 0u64;
         let mut misses = 0u64;
         let mut fresh = 0u64;
+        let mut failed = 0u64;
         let mut dirty = 0u64;
         let mut interrupted = 0u64;
         let mut truncated = 0u64;
@@ -320,6 +324,7 @@ impl StatsSummary {
                 }
                 match ev.outcome {
                     EventOutcome::Fresh => fresh += 1,
+                    EventOutcome::Failed => failed += 1,
                     EventOutcome::Dirty => dirty += 1,
                     EventOutcome::Interrupted => interrupted += 1,
                     EventOutcome::Truncated => truncated += 1,
@@ -341,6 +346,7 @@ impl StatsSummary {
             hits,
             misses,
             fresh,
+            failed,
             dirty,
             interrupted,
             truncated,
@@ -372,6 +378,7 @@ impl StatsSummary {
         );
 
         let notes: Vec<String> = [
+            (self.failed, "failed"),
             (self.dirty, "dirty"),
             (self.interrupted, "interrupted"),
             (self.truncated, "truncated"),

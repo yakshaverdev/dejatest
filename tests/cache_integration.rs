@@ -115,6 +115,9 @@ fn spawn_dejatest_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]
         .env_remove("DEJATEST_FRESH")
         .env_remove("DEJATEST_DISABLE")
         .env_remove("DEJATEST_VERBOSE");
+    for var in dejatest::key::DEFAULT_ENV_VARS {
+        cmd.env_remove(var);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -210,7 +213,7 @@ fn cache_cli_lifecycle() {
     assert!(String::from_utf8_lossy(&reverted.stderr).contains("dejatest: cached"));
     assert_eq!(line_count(&counter), 3);
 
-    // 4. Failures cache with --fresh hint; --fresh reruns and replaces stored entry.
+    // 4. Failures are never cached; passing runs cache, and `--fresh` replaces or clears them.
     let fail_flag = tmp.0.join("should_fail");
     fs::write(&fail_flag, "1").unwrap();
     let flaky_script = format!(
@@ -226,24 +229,39 @@ fn cache_cli_lifecycle() {
     );
     assert_eq!(line_count(&counter), 4);
 
-    let cached_fail = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
-    assert_eq!(cached_fail.status.code(), Some(7));
-    let cached_fail_err = String::from_utf8_lossy(&cached_fail.stderr);
-    assert!(cached_fail_err.contains("rerun with --fresh"));
-    assert!(cached_fail_err.contains("boom\n"));
-    assert_eq!(line_count(&counter), 4);
+    let repeat_fail = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
+    assert_eq!(repeat_fail.status.code(), Some(7));
+    let repeat_fail_err = String::from_utf8_lossy(&repeat_fail.stderr);
+    assert!(!repeat_fail_err.contains("dejatest: cached"));
+    assert!(repeat_fail_err.contains("boom\n"));
+    assert_eq!(line_count(&counter), 5);
 
     fs::remove_file(&fail_flag).unwrap();
-    let refreshed = run_dejatest(&repo, &["--fresh", "--", "sh", "-c", &flaky_script]);
-    assert_eq!(refreshed.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&refreshed.stdout), "ok\n");
-    assert_eq!(line_count(&counter), 5);
+    let passed = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
+    assert_eq!(passed.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&passed.stdout), "ok\n");
+    assert_eq!(line_count(&counter), 6);
 
-    let after_fresh = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
-    assert_eq!(after_fresh.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&after_fresh.stdout), "ok\n");
-    assert!(String::from_utf8_lossy(&after_fresh.stderr).contains("dejatest: cached"));
-    assert_eq!(line_count(&counter), 5);
+    let cached_pass = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
+    assert_eq!(cached_pass.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&cached_pass.stdout), "ok\n");
+    assert!(String::from_utf8_lossy(&cached_pass.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(&counter), 6);
+
+    // A `--fresh` failure invalidates the previously cached pass.
+    fs::write(&fail_flag, "1").unwrap();
+    assert_eq!(
+        run_dejatest(&repo, &["--fresh", "--", "sh", "-c", &flaky_script])
+            .status
+            .code(),
+        Some(7)
+    );
+    assert_eq!(line_count(&counter), 7);
+    fs::remove_file(&fail_flag).unwrap();
+    let after_fresh_fail = run_dejatest(&repo, &["--", "sh", "-c", &flaky_script]);
+    assert_eq!(after_fresh_fail.status.code(), Some(0));
+    assert!(!String::from_utf8_lossy(&after_fresh_fail.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(&counter), 8);
 
     assert_dirty_and_fallback(&tmp.0, &repo, &counter, &script);
 }
@@ -260,7 +278,7 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
         String::from_utf8_lossy(&run_dejatest(repo, &["--", "sh", "-c", &dirty_script]).stdout),
         "clean\n"
     );
-    assert_eq!(line_count(counter), 6);
+    assert_eq!(line_count(counter), 9);
 
     fs::write(&dirty_flag, "1").unwrap();
     assert_eq!(
@@ -274,7 +292,7 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
 
     let after_dirty = run_dejatest(repo, &["--", "sh", "-c", &dirty_script]);
     assert!(!String::from_utf8_lossy(&after_dirty.stderr).contains("dejatest: cached"));
-    assert_eq!(line_count(counter), 8);
+    assert_eq!(line_count(counter), 11);
 
     // Nested invocation bypasses cache/locking (executes primed inner command again).
     let nested = run_dejatest(
@@ -285,7 +303,7 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     assert_eq!(String::from_utf8_lossy(&nested.stdout), "val:v1\n");
     assert_eq!(
         line_count(counter),
-        9,
+        12,
         "nested dejatest must bypass cache and execute inner command"
     );
 
@@ -295,16 +313,16 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     assert_eq!(String::from_utf8_lossy(&outside.stdout), "bare\n");
     assert!(String::from_utf8_lossy(&outside.stderr).contains("running uncached"));
 
-    // `dejatest stats` summarizes recorded hits, misses, dirty, and fresh runs.
+    // `dejatest stats` summarizes recorded hits, misses, failed, and dirty runs.
     let stats = run_dejatest(repo, &["stats"]);
     assert_eq!(stats.status.code(), Some(0));
     let stats_out = String::from_utf8_lossy(&stats.stdout);
     assert!(
-        stats_out.contains("Runs:       13 (4 hits, 9 misses"),
+        stats_out.contains("Runs:       15 (3 hits, 12 misses"),
         "stats={stats_out}"
     );
+    assert!(stats_out.contains("3 failed"), "stats={stats_out}");
     assert!(stats_out.contains("1 dirty"), "stats={stats_out}");
-    assert!(stats_out.contains("1 fresh"), "stats={stats_out}");
 
     // `dejatest stats` outside a git repo exits non-zero cleanly.
     let stats_outside = run_dejatest(root, &["stats"]);
@@ -312,9 +330,9 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
 
     // Env overrides: `DEJATEST_DISABLE=1` bypasses without overwriting (and wins
     // over `DEJATEST_FRESH=1`); `DEJATEST_FRESH=1` reruns and replaces the entry.
-    let env_flag = root.join("env_fail");
+    let env_flag = root.join("env_v2");
     let env_script = format!(
-        "echo x >> '{}'; if [ -f '{}' ]; then echo env-fail >&2; exit 9; else echo env-ok; fi",
+        "echo x >> '{}'; if [ -f '{}' ]; then echo env-v2; else echo env-v1; fi",
         counter.display(),
         env_flag.display()
     );
@@ -324,7 +342,7 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
             .code(),
         Some(0)
     );
-    assert_eq!(line_count(counter), 10);
+    assert_eq!(line_count(counter), 13);
 
     fs::write(&env_flag, "1").unwrap();
     let disabled = run_dejatest_with_env(
@@ -332,31 +350,31 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
         &["--", "sh", "-c", &env_script],
         &[("DEJATEST_DISABLE", "1"), ("DEJATEST_FRESH", "1")],
     );
-    assert_eq!(disabled.status.code(), Some(9));
-    assert_eq!(String::from_utf8_lossy(&disabled.stderr), "env-fail\n");
-    assert_eq!(line_count(counter), 11);
+    assert_eq!(disabled.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&disabled.stdout), "env-v2\n");
+    assert_eq!(line_count(counter), 14);
 
     let still_cached = run_dejatest(repo, &["--", "sh", "-c", &env_script]);
     assert_eq!(still_cached.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&still_cached.stdout), "env-ok\n");
+    assert_eq!(String::from_utf8_lossy(&still_cached.stdout), "env-v1\n");
     assert!(String::from_utf8_lossy(&still_cached.stderr).contains("dejatest: cached"));
-    assert_eq!(line_count(counter), 11);
+    assert_eq!(line_count(counter), 14);
 
     let env_fresh = run_dejatest_with_env(
         repo,
         &["--", "sh", "-c", &env_script],
         &[("DEJATEST_FRESH", "1")],
     );
-    assert_eq!(env_fresh.status.code(), Some(9));
-    assert_eq!(String::from_utf8_lossy(&env_fresh.stderr), "env-fail\n");
-    assert_eq!(line_count(counter), 12);
+    assert_eq!(env_fresh.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&env_fresh.stdout), "env-v2\n");
+    assert_eq!(line_count(counter), 15);
 
     fs::remove_file(&env_flag).unwrap();
     let replaced = run_dejatest(repo, &["--", "sh", "-c", &env_script]);
-    assert_eq!(replaced.status.code(), Some(9));
+    assert_eq!(replaced.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&replaced.stdout), "env-v2\n");
     assert!(String::from_utf8_lossy(&replaced.stderr).contains("dejatest: cached"));
-    assert!(String::from_utf8_lossy(&replaced.stderr).contains("env-fail\n"));
-    assert_eq!(line_count(counter), 12);
+    assert_eq!(line_count(counter), 15);
 }
 
 #[test]
@@ -457,7 +475,7 @@ fn worktree_sharing_and_concurrent_locking() {
 }
 
 #[test]
-fn config_env_files_ignore_scope_and_excluded_exit_codes() {
+fn config_env_files_ignore_scope_and_local_config() {
     let tmp = TempDir::new("config");
     let repo = init_repo(&tmp.0);
     let counter = tmp.0.join("count.log");
@@ -476,7 +494,6 @@ fn config_env_files_ignore_scope_and_excluded_exit_codes() {
 env = ["DB_URL"]
 files = [".env"]
 ignore = ["docs/", "**/*.md"]
-no_cache_exit_codes = [4]
 "#,
     )
     .unwrap();
@@ -535,10 +552,10 @@ no_cache_exit_codes = [4]
     assert_eq!(line_count(&counter), 5);
 
     // 4. `--scope` isolates backend from frontend changes.
-    assert_scope_and_excluded_exit_codes(&tmp.0, &repo, &counter, &script);
+    assert_scope_and_pass_only_behavior(&tmp.0, &repo, &counter, &script);
 }
 
-fn assert_scope_and_excluded_exit_codes(root: &Path, repo: &Path, counter: &Path, script: &str) {
+fn assert_scope_and_pass_only_behavior(root: &Path, repo: &Path, counter: &Path, script: &str) {
     let scoped1 = run_dejatest_with_env(
         repo,
         &["--scope", "backend", "--", "sh", "-c", script],
@@ -649,11 +666,11 @@ fn assert_scope_and_excluded_exit_codes(root: &Path, repo: &Path, counter: &Path
     let _ = fs::remove_dir_all(repo.join("base1"));
     let _ = fs::remove_dir_all(repo.join("base2"));
 
-    assert_excluded_exit_codes_and_errors(root, repo, counter);
+    assert_pass_only_and_config_errors(root, repo, counter);
 }
 
-fn assert_excluded_exit_codes_and_errors(root: &Path, repo: &Path, counter: &Path) {
-    // 5. `no_cache_exit_codes` prevents caching exit 4 and invalidates prior pass on `--fresh`.
+fn assert_pass_only_and_config_errors(root: &Path, repo: &Path, counter: &Path) {
+    // 5. Non-zero exit codes are never cached, and `--fresh` failure clears prior pass.
     let exit4_flag = root.join("exit4");
     let exit4_script = format!(
         "echo x >> '{}'; if [ -f '{}' ]; then echo usage-err >&2; exit 4; else echo pass; fi",
@@ -677,13 +694,13 @@ fn assert_excluded_exit_codes_and_errors(root: &Path, repo: &Path, counter: &Pat
     );
     assert_eq!(line_count(counter), 9);
 
-    // Neither the old pass nor the excluded exit 4 is cached now.
+    // Neither the old pass nor the failure is cached now.
     let repeat_exit4 = run_dejatest(repo, &["--verbose", "--", "sh", "-c", &exit4_script]);
     assert_eq!(repeat_exit4.status.code(), Some(4));
     let exit4_err = String::from_utf8_lossy(&repeat_exit4.stderr);
     assert!(!exit4_err.contains("dejatest: cached"));
     assert!(
-        exit4_err.contains("dejatest: not cached (exit code 4 excluded by config)"),
+        exit4_err.contains("dejatest: not cached (exit 4; "),
         "stderr={exit4_err:?}"
     );
     assert_eq!(line_count(counter), 10);
@@ -716,7 +733,7 @@ fn assert_local_config_env_globs_and_max_age(root: &Path, repo: &Path) {
     fs::create_dir_all(local_cfg.parent().unwrap()).unwrap();
     fs::write(
         &local_cfg,
-        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nno_cache_exit_codes = [4]\nmax_age = \"60s\"\n",
+        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nmax_age = \"60s\"\n",
     )
     .unwrap();
 
@@ -762,7 +779,7 @@ fn assert_local_config_env_globs_and_max_age(root: &Path, repo: &Path) {
     assert!(!String::from_utf8_lossy(&l3.stderr).contains("dejatest: cached"));
 
     // After `max_age = "1s"` elapses, the cached entry expires and re-executes; if
-    // the rerun is uncacheable (exit 4), raising `max_age` must not resurrect it.
+    // the rerun fails, raising `max_age` must not resurrect the expired pass.
     let exp_flag = root.join("exp_fail");
     let exp_cmd = format!(
         "if [ -f '{}' ]; then echo expired-fail >&2; exit 4; else echo expired-ok; fi",
@@ -776,7 +793,7 @@ fn assert_local_config_env_globs_and_max_age(root: &Path, repo: &Path) {
     );
     fs::write(
         &local_cfg,
-        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nno_cache_exit_codes = [4]\nmax_age = \"1s\"\n",
+        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nmax_age = \"1s\"\n",
     )
     .unwrap();
     std::thread::sleep(Duration::from_millis(1_050));
@@ -787,7 +804,7 @@ fn assert_local_config_env_globs_and_max_age(root: &Path, repo: &Path) {
 
     fs::write(
         &local_cfg,
-        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nno_cache_exit_codes = [4]\nmax_age = \"60s\"\n",
+        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nmax_age = \"60s\"\n",
     )
     .unwrap();
     let after_relax = run_dejatest(&wt, &["--", "sh", "-c", &exp_cmd]);
@@ -798,17 +815,35 @@ fn assert_local_config_env_globs_and_max_age(root: &Path, repo: &Path) {
     );
 
     // Modifying personal local config mid-run prevents caching and reports it in verbose mode.
+    assert_local_config_dirty_and_verbose_context(&wt, &local_cfg);
+}
+
+fn assert_local_config_dirty_and_verbose_context(wt: &Path, local_cfg: &Path) {
     let mut_local_cmd = format!(
         "echo '# mid-run' >> '{}'; echo mut-local",
         local_cfg.display()
     );
-    let mut_local = run_dejatest(&wt, &["--verbose", "--", "sh", "-c", &mut_local_cmd]);
+    let mut_local = run_dejatest(wt, &["--verbose", "--", "sh", "-c", &mut_local_cmd]);
     assert_eq!(mut_local.status.code(), Some(0));
     let mut_local_err = String::from_utf8_lossy(&mut_local.stderr);
     assert!(
         mut_local_err
-            .contains("dejatest: not cached (dirty tree: <git-common-dir>/dejatest/config.toml)"),
+            .contains("dejatest: not cached (dirty tree: <git-common-dir>/dejatest/config.toml;"),
         "stderr={mut_local_err:?}"
+    );
+
+    // Verbose mode prints safe env context (plain MIX_ENV, hashed custom var).
+    let ctx_v = run_dejatest_with_env(
+        wt,
+        &["--verbose", "--", "sh", "-c", "echo ctx-check"],
+        &[("MIX_ENV", "test"), ("LOCAL_ONLY_VAR", "super-secret")],
+    );
+    let ctx_err = String::from_utf8_lossy(&ctx_v.stderr);
+    assert!(
+        ctx_err.contains("MIX_ENV=test")
+            && ctx_err.contains("LOCAL_ONLY_VAR=<")
+            && !ctx_err.contains("super-secret"),
+        "stderr={ctx_err:?}"
     );
 }
 

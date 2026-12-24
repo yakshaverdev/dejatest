@@ -134,10 +134,10 @@ pub enum RunOutcome {
     Hit,
     MissStored,
     FreshStored,
+    Failed,
     DirtyTree,
     Interrupted,
     Truncated,
-    ExcludedExitCode,
     Uncached,
 }
 
@@ -276,7 +276,7 @@ impl CacheStore {
         }
         let bytes = fs::read(&path).ok()?;
         let entry = CacheEntry::decode(&bytes).ok()?;
-        if is_entry_expired(&entry.meta, max_age, unix_now_ms()) {
+        if entry.meta.exit_code != 0 || is_entry_expired(&entry.meta, max_age, unix_now_ms()) {
             return None;
         }
         // Best-effort touch so eviction behaves as LRU rather than FIFO.
@@ -479,6 +479,29 @@ pub const DISABLE_ENV_VAR: &str = "DEJATEST_DISABLE";
 pub const VERBOSE_ENV_VAR: &str = "DEJATEST_VERBOSE";
 
 const MAX_DIRTY_PATHS_DISPLAYED: usize = 5;
+const MAX_VERBOSE_ENV_DISPLAYED: usize = 8;
+const MAX_PLAIN_ENV_VALUE_CHARS: usize = 32;
+
+/// Built-in non-secret test environment variables whose values can be printed
+/// directly in `--verbose` diagnostics (all other set env vars print a short
+/// value hash so raw values are never printed to stderr).
+const PLAIN_VERBOSE_ENV_VARS: &[&str] = &[
+    "CGO_ENABLED",
+    "CI",
+    "GOARCH",
+    "GOOS",
+    "INSTA_UPDATE",
+    "MIX_ENV",
+    "MIX_TARGET",
+    "MIX_TEST_PARTITION",
+    "NODE_ENV",
+    "PYTHONOPTIMIZE",
+    "RACK_ENV",
+    "RAILS_ENV",
+    "RUST_BACKTRACE",
+    "UPDATE_EXPECT",
+    "UPDATE_SNAPSHOTS",
+];
 
 /// Options controlling how [`execute_cached`] runs.
 #[derive(Debug, Clone, Default)]
@@ -494,6 +517,7 @@ struct RunSnapshot {
     config_digests: ConfigDigests,
     extra_files_hash: Option<String>,
     scopes: Vec<PathBuf>,
+    key_context: String,
     key: CacheKey,
 }
 
@@ -537,11 +561,12 @@ pub fn execute_cached(
 
     let store = CacheStore::for_common_dir(&repo.common_dir);
     let event_log = EventLog::for_common_dir(&repo.common_dir);
-    let compute_state = || compute_run_snapshot(&repo, command, cwd, &options.scopes);
+    let compute_state = || compute_run_snapshot(&repo, command, cwd, &options.scopes, verbose);
 
     let (mut lock, snapshot) = match prepare_locked_run(&store, fresh, &compute_state) {
-        LockStep::Hit(entry) => {
-            return replay_and_log(&event_log, command, &entry);
+        LockStep::Hit { entry, key_context } => {
+            let ctx = verbose.then_some(key_context.as_str());
+            return replay_and_log(&event_log, command, &entry, ctx);
         }
         LockStep::Uncached {
             reason,
@@ -568,7 +593,7 @@ pub fn execute_cached(
     );
     let uncacheable = matches!(
         outcome,
-        RunOutcome::DirtyTree | RunOutcome::Truncated | RunOutcome::ExcludedExitCode
+        RunOutcome::DirtyTree | RunOutcome::Truncated | RunOutcome::Failed
     );
     set_lock_uncacheable_marker(&mut lock, uncacheable.then_some(&snapshot.key));
     drop(lock);
@@ -588,6 +613,7 @@ fn compute_run_snapshot(
     command: &[OsString],
     cwd: &Path,
     raw_scopes: &[OsString],
+    verbose: bool,
 ) -> Result<RunSnapshot, String> {
     let loaded =
         RepoConfig::load_for_repo(&repo.work_tree, &repo.common_dir).map_err(|e| e.to_string())?;
@@ -598,6 +624,11 @@ fn compute_run_snapshot(
     let extra_files_hash =
         hash_extra_files(&repo.work_tree, &loaded.config.files).map_err(|e| e.to_string())?;
     let env_snapshot = collect_env(&loaded.config.env);
+    let key_context = if verbose {
+        format_key_context(&repo.rel_cwd, &scopes, &env_snapshot)
+    } else {
+        String::new()
+    };
     let resolved_program: Option<ProgramIdentity> = command
         .first()
         .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree));
@@ -622,7 +653,6 @@ fn compute_run_snapshot(
         ignores: &loaded.config.ignore,
         extra_files_hash: extra_files_hash.as_deref(),
         program_content_hash: program_content_hash.as_deref(),
-        no_cache_exit_codes: &loaded.config.no_cache_exit_codes,
     });
     Ok(RunSnapshot {
         tree,
@@ -630,12 +660,16 @@ fn compute_run_snapshot(
         config_digests: loaded.digests,
         extra_files_hash,
         scopes,
+        key_context,
         key,
     })
 }
 
 enum LockStep {
-    Hit(CacheEntry),
+    Hit {
+        entry: CacheEntry,
+        key_context: String,
+    },
     Uncached {
         reason: Option<String>,
         verbose_only: bool,
@@ -698,7 +732,10 @@ fn prepare_locked_run(
     for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
         // Fast path: serve existing entry without touching the lock.
         if !fresh && let Some(entry) = store.load_if_fresh(&snapshot.key, snapshot.config.max_age) {
-            return LockStep::Hit(entry);
+            return LockStep::Hit {
+                entry,
+                key_context: snapshot.key_context,
+            };
         }
 
         // Serialize concurrent identical misses via advisory stripe lock.
@@ -743,18 +780,28 @@ fn prepare_locked_run(
         // Re-check after acquiring the lock: another agent may have just stored it.
         if !fresh && let Some(entry) = store.load_if_fresh(&snapshot.key, snapshot.config.max_age) {
             drop(lock);
-            return LockStep::Hit(entry);
+            return LockStep::Hit {
+                entry,
+                key_context: snapshot.key_context,
+            };
         }
 
         // If the previous holder of this exact key marked it uncacheable
-        // (dirty tree, truncated output, or excluded exit code), drop the lock
-        // and run uncached so parallel agents do not serialize uncacheable
-        // suites. For stripe collisions or interrupted holders, keep the lock
-        // and lead the run.
+        // (failed, dirty tree, or truncated output), drop the lock and run
+        // uncached so parallel agents do not serialize uncacheable suites. For
+        // stripe collisions or interrupted holders, keep the lock and lead the run.
         if waited && !fresh && lock_marked_uncacheable(&mut lock, &snapshot.key) {
             drop(lock);
+            let reason = if snapshot.key_context.is_empty() {
+                "previous run for this key was not cacheable".into()
+            } else {
+                format!(
+                    "previous run for this key was not cacheable; {}",
+                    snapshot.key_context
+                )
+            };
             return LockStep::Uncached {
-                reason: Some("previous run for this key was not cacheable".into()),
+                reason: Some(reason),
                 verbose_only: true,
             };
         }
@@ -779,7 +826,10 @@ fn run_uncached_logged(
     cwd: &Path,
     reason: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
-    let report = run_uncached(command, cwd, reason)?;
+    let mut report = run_uncached(command, cwd, reason)?;
+    if report.outcome == RunOutcome::Uncached && report.exit_code != 0 {
+        report.outcome = RunOutcome::Failed;
+    }
     record_event(log, command, &report);
     Ok(report)
 }
@@ -788,8 +838,9 @@ fn replay_and_log(
     log: &EventLog,
     command: &[OsString],
     entry: &CacheEntry,
+    verbose_context: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
-    let report = replay_hit(entry)?;
+    let report = replay_hit(entry, verbose_context)?;
     record_event(log, command, &report);
     Ok(report)
 }
@@ -850,27 +901,33 @@ fn finalize_run_storage(
 ) -> RunOutcome {
     if interrupted {
         if verbose {
-            let _ = writeln!(io::stderr(), "dejatest: not cached (interrupted)");
+            let _ = writeln!(
+                io::stderr(),
+                "dejatest: not cached (interrupted; {})",
+                snapshot.key_context
+            );
         }
         return RunOutcome::Interrupted;
     }
-    if snapshot.config.no_cache_exit_codes.contains(&exit_code) {
+    if exit_code != 0 {
         invalidate_stale_entry(store, &snapshot.key);
         if verbose {
             let _ = writeln!(
                 io::stderr(),
-                "dejatest: not cached (exit code {exit_code} excluded by config)"
+                "dejatest: not cached (exit {exit_code}; {})",
+                snapshot.key_context
             );
         }
-        return RunOutcome::ExcludedExitCode;
+        return RunOutcome::Failed;
     }
     if output.is_truncated() {
         invalidate_stale_entry(store, &snapshot.key);
         if verbose {
             let _ = writeln!(
                 io::stderr(),
-                "dejatest: not cached (output exceeded {} MiB)",
-                DEFAULT_MAX_CAPTURE_BYTES / (1024 * 1024)
+                "dejatest: not cached (output exceeded {} MiB; {})",
+                DEFAULT_MAX_CAPTURE_BYTES / (1024 * 1024),
+                snapshot.key_context
             );
         }
         return RunOutcome::Truncated;
@@ -892,8 +949,9 @@ fn finalize_run_storage(
                     let dur = format_duration(duration);
                     let _ = writeln!(
                         io::stderr(),
-                        "dejatest: stored (tree {}, {dur}, exit {exit_code})",
-                        snapshot.tree.short()
+                        "dejatest: stored (tree {}, {dur}, exit 0; {})",
+                        snapshot.tree.short(),
+                        snapshot.key_context
                     );
                 }
                 if fresh {
@@ -912,7 +970,11 @@ fn finalize_run_storage(
         invalidate_stale_entry(store, &snapshot.key);
         if verbose {
             let detail = describe_dirty_inputs(repo, snapshot, &after_res);
-            let _ = writeln!(io::stderr(), "dejatest: not cached ({detail})");
+            let _ = writeln!(
+                io::stderr(),
+                "dejatest: not cached ({detail}; {})",
+                snapshot.key_context
+            );
         }
         RunOutcome::DirtyTree
     }
@@ -982,16 +1044,24 @@ fn run_uncached(
         let _ = writeln!(io::stderr(), "dejatest: running uncached ({reason})");
     }
     let res = run_command_with_sinks(command, cwd, 0, io::stdout(), io::stderr())?;
+    let outcome = if res.interrupted {
+        RunOutcome::Interrupted
+    } else {
+        RunOutcome::Uncached
+    };
     Ok(CachedRunReport {
         exit_code: res.exit_code,
-        outcome: RunOutcome::Uncached,
+        outcome,
         duration: res.duration,
         saved: Duration::ZERO,
     })
 }
 
-fn replay_hit(entry: &CacheEntry) -> Result<CachedRunReport, CacheError> {
-    let header = format_cache_header(&entry.meta, unix_now_secs());
+fn replay_hit(
+    entry: &CacheEntry,
+    verbose_context: Option<&str>,
+) -> Result<CachedRunReport, CacheError> {
+    let header = format_cache_header(&entry.meta, unix_now_secs(), verbose_context);
     let mut stderr = io::stderr();
     let _ = writeln!(stderr, "{header}");
     let _ = stderr.flush();
@@ -1012,18 +1082,105 @@ fn replay_hit(entry: &CacheEntry) -> Result<CachedRunReport, CacheError> {
 }
 
 #[must_use]
-pub fn format_cache_header(meta: &EntryMeta, now_unix_secs: u64) -> String {
+pub fn format_cache_header(
+    meta: &EntryMeta,
+    now_unix_secs: u64,
+    verbose_context: Option<&str>,
+) -> String {
     let short_tree: String = meta.tree_hash.chars().take(7).collect();
     let age = format_age(now_unix_secs.saturating_sub(meta.created_unix_secs));
     let dur = format_duration(Duration::from_millis(meta.duration_ms));
-    if meta.exit_code == 0 {
-        format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0)")
-    } else {
-        format!(
-            "dejatest: cached (tree {short_tree}, {age}, {dur}, exit {}; rerun with --fresh)",
-            meta.exit_code
-        )
+    match verbose_context {
+        Some(ctx) => format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0; {ctx})"),
+        None => format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0)"),
     }
+}
+
+/// Format active cache key context for `--verbose` diagnostics so setup
+/// mismatches (such as `MIX_ENV` unset vs `test`, different `cwd`, or active
+/// `--scope` paths) are immediately visible without leaking secret env values.
+#[must_use]
+pub fn format_key_context(
+    rel_cwd: &Path,
+    scopes: &[PathBuf],
+    env: &[(OsString, Option<OsString>)],
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+
+    let cwd_str = rel_cwd.to_string_lossy();
+    let trimmed_cwd = cwd_str.trim_end_matches('/');
+    if !trimmed_cwd.is_empty() {
+        parts.push(format!("cwd {}", sanitize_terminal_text(trimmed_cwd)));
+    }
+
+    if !scopes.is_empty() {
+        let shown: Vec<String> = scopes
+            .iter()
+            .take(MAX_DIRTY_PATHS_DISPLAYED)
+            .map(|p| sanitize_terminal_text(&p.to_string_lossy()))
+            .collect();
+        let mut scope_text = format!("scope {}", shown.join(","));
+        if scopes.len() > MAX_DIRTY_PATHS_DISPLAYED {
+            let _ = write!(
+                scope_text,
+                " (+{} more)",
+                scopes.len() - MAX_DIRTY_PATHS_DISPLAYED
+            );
+        }
+        parts.push(scope_text);
+    }
+
+    // Show built-in plain env vars (like MIX_ENV, NODE_ENV, CI) ahead of custom
+    // vars so large wildcard matches never crowd out the primary test env vars.
+    let mut ordered_env: Vec<(&OsString, &OsString)> = env
+        .iter()
+        .filter_map(|(name, val)| val.as_ref().map(|v| (name, v)))
+        .collect();
+    ordered_env.sort_by_key(|(name, _)| {
+        let is_plain = name
+            .to_str()
+            .is_some_and(|n| PLAIN_VERBOSE_ENV_VARS.contains(&n));
+        (!is_plain, name.as_encoded_bytes())
+    });
+
+    let mut set_env: Vec<String> = Vec::new();
+    let mut extra_env = 0usize;
+    for (name, val) in ordered_env {
+        if set_env.len() < MAX_VERBOSE_ENV_DISPLAYED {
+            let name_clean = sanitize_terminal_text(&name.to_string_lossy());
+            let formatted_val = format_verbose_env_value(name, val);
+            set_env.push(format!("{name_clean}={formatted_val}"));
+        } else {
+            extra_env += 1;
+        }
+    }
+    if set_env.is_empty() {
+        parts.push("env none".to_string());
+    } else {
+        let mut env_text = format!("env {}", set_env.join(" "));
+        if extra_env > 0 {
+            let _ = write!(env_text, " (+{extra_env} more)");
+        }
+        parts.push(env_text);
+    }
+
+    parts.join(", ")
+}
+
+fn format_verbose_env_value(name: &OsString, val: &OsString) -> String {
+    let plain_allowed = name
+        .to_str()
+        .is_some_and(|n| PLAIN_VERBOSE_ENV_VARS.contains(&n));
+    if plain_allowed
+        && let Some(s) = val.to_str()
+        && s.chars().count() <= MAX_PLAIN_ENV_VALUE_CHARS
+        && !s.chars().any(char::is_control)
+        && !s.chars().any(char::is_whitespace)
+    {
+        return sanitize_terminal_text(s);
+    }
+    let hex = sha256_hex(val.as_encoded_bytes());
+    format!("<{}>", &hex[..6])
 }
 
 #[must_use]
@@ -1138,7 +1295,6 @@ mod tests {
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
-            no_cache_exit_codes: &[],
         })
     }
 
@@ -1169,18 +1325,14 @@ mod tests {
         assert!(CacheEntry::decode(b"BAD!").is_err());
 
         assert_eq!(
-            format_cache_header(&entry.meta, 1_240),
+            format_cache_header(&entry.meta, 1_240, None),
             "dejatest: cached (tree 3fa2c91, 4m ago, 41s, exit 0)"
         );
-        let fail_meta = EntryMeta {
-            exit_code: 1,
-            duration_ms: 1_450,
-            ..entry.meta.clone()
-        };
         assert_eq!(
-            format_cache_header(&fail_meta, 1_002),
-            "dejatest: cached (tree 3fa2c91, just now, 1.4s, exit 1; rerun with --fresh)"
+            format_cache_header(&entry.meta, 1_240, Some("env MIX_ENV=test")),
+            "dejatest: cached (tree 3fa2c91, 4m ago, 41s, exit 0; env MIX_ENV=test)"
         );
+        assert_key_context_formatting();
 
         for (max_age, now_ms, expected) in [
             (None, 9_999_000, false),
@@ -1257,6 +1409,40 @@ mod tests {
         tight.store(&k_c, &entry).unwrap();
         assert_eq!(fs::read_dir(tight.entries_dir()).unwrap().count(), 1);
 
+        // Non-zero legacy entries on disk are rejected on load.
+        let mut fail_entry = entry.clone();
+        fail_entry.meta.exit_code = 7;
+        store.store(&k_c, &fail_entry).unwrap();
+        assert!(store.load(&k_c).is_none());
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_key_context_formatting() {
+        let ctx = format_key_context(
+            Path::new("apps/web/"),
+            &[PathBuf::from("backend")],
+            &[
+                (OsString::from("MIX_ENV"), Some(OsString::from("test"))),
+                (
+                    OsString::from("DB_URL"),
+                    Some(OsString::from("postgres://secret")),
+                ),
+                (OsString::from("CI"), None),
+            ],
+        );
+        assert!(
+            ctx.contains("cwd apps/web") && ctx.contains("scope backend"),
+            "{ctx}"
+        );
+        assert!(
+            ctx.contains("MIX_ENV=test") && ctx.contains("DB_URL=<"),
+            "{ctx}"
+        );
+        assert!(
+            !ctx.contains("secret"),
+            "custom env value must be hashed: {ctx}"
+        );
+        assert_eq!(format_key_context(Path::new(""), &[], &[]), "env none");
     }
 }
