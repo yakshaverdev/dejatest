@@ -334,29 +334,7 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     assert_eq!(String::from_utf8_lossy(&outside.stdout), "bare\n");
     assert!(String::from_utf8_lossy(&outside.stderr).contains("running uncached"));
 
-    // `dejatest stats` summarizes recorded hits, misses, failed, and dirty runs.
-    let stats = run_dejatest(repo, &["stats"]);
-    assert_eq!(stats.status.code(), Some(0));
-    let stats_out = String::from_utf8_lossy(&stats.stdout);
-    assert!(
-        stats_out.contains("Runs:       17 (4 hits, 13 misses"),
-        "stats={stats_out}"
-    );
-    assert!(stats_out.contains("3 failed"), "stats={stats_out}");
-    assert!(stats_out.contains("1 dirty"), "stats={stats_out}");
-
-    // `dejatest stats` outside a git repo exits non-zero cleanly.
-    let stats_outside = run_dejatest(root, &["stats"]);
-    assert_ne!(stats_outside.status.code(), Some(0));
-
-    // `dejatest setup` prints embedded agent setup instructions even outside a git repo.
-    let setup_out = run_dejatest(root, &["setup"]);
-    assert_eq!(setup_out.status.code(), Some(0));
-    let setup_text = String::from_utf8_lossy(&setup_out.stdout);
-    assert!(
-        setup_text.contains("Setting up dejatest") && setup_text.contains("DEJATEST_VERBOSE=1"),
-        "setup={setup_text}"
-    );
+    assert_stats_reset_and_setup(root, repo);
 
     // Env overrides: `DEJATEST_DISABLE=1` bypasses without overwriting (and wins
     // over `DEJATEST_FRESH=1`); `DEJATEST_FRESH=1` reruns and replaces the entry.
@@ -405,6 +383,43 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     assert_eq!(String::from_utf8_lossy(&replaced.stdout), "env-v2\n");
     assert!(String::from_utf8_lossy(&replaced.stderr).contains("dejatest: cached"));
     assert_eq!(line_count(counter), 15);
+}
+
+fn assert_stats_reset_and_setup(root: &Path, repo: &Path) {
+    // `dejatest stats` summarizes recorded hits, eligible misses, failed, and dirty runs.
+    let stats = run_dejatest(repo, &["stats"]);
+    assert_eq!(stats.status.code(), Some(0));
+    let stats_out = String::from_utf8_lossy(&stats.stdout);
+    // 17 total: 4 hits, 9 eligible misses, 3 failed (1 forced), 1 dirty (forced).
+    assert!(
+        stats_out.contains("Runs:       17 (4 hits, 9 misses, 30.8% hit rate)"),
+        "stats={stats_out}"
+    );
+    assert!(stats_out.contains("3 failed"), "stats={stats_out}");
+    assert!(stats_out.contains("1 dirty"), "stats={stats_out}");
+    assert!(stats_out.contains("2 fresh"), "stats={stats_out}");
+
+    // `dejatest stats --reset` clears recorded stats cleanly.
+    let reset = run_dejatest(repo, &["stats", "--reset"]);
+    assert_eq!(reset.status.code(), Some(0));
+    let stats_after_reset = run_dejatest(repo, &["stats"]);
+    assert_eq!(
+        String::from_utf8_lossy(&stats_after_reset.stdout),
+        "No runs recorded for this repository yet.\n"
+    );
+
+    // `dejatest stats` outside a git repo exits non-zero cleanly.
+    let stats_outside = run_dejatest(root, &["stats"]);
+    assert_ne!(stats_outside.status.code(), Some(0));
+
+    // `dejatest setup` prints embedded agent setup instructions even outside a git repo.
+    let setup_out = run_dejatest(root, &["setup"]);
+    assert_eq!(setup_out.status.code(), Some(0));
+    let setup_text = String::from_utf8_lossy(&setup_out.stdout);
+    assert!(
+        setup_text.contains("Setting up dejatest") && setup_text.contains("DEJATEST_VERBOSE=1"),
+        "setup={setup_text}"
+    );
 }
 
 #[test]
@@ -1120,6 +1135,124 @@ fn assert_named_scopes(wt: &Path, local_cfg: &Path) {
     let sym2 = run_dejatest(wt, &["--scope", "@sym", "--", "cat", "selected"]);
     assert_eq!(String::from_utf8_lossy(&sym2.stdout), "BAD\n");
     assert!(!String::from_utf8_lossy(&sym2.stderr).contains("dejatest: cached"));
+
+    assert_env_exclusions_unmatched_ignore_explain_and_nearest_pass(wt, local_cfg);
+}
+
+fn assert_env_exclusions_unmatched_ignore_explain_and_nearest_pass(wt: &Path, local_cfg: &Path) {
+    // `!` exclusions in `env`, unmatched `ignore` warning, and `dejatest explain` dry-run.
+    fs::write(
+        local_cfg,
+        "env = [\"DATASETS_*\", \"!DATASETS_LOCK\"]\nignore = [\"docs/\", \"dcos/\"]\n",
+    )
+    .unwrap();
+    let probe_cmd = ["sh", "-c", "cat app.txt"];
+    let ex_miss = run_dejatest_with_env(
+        wt,
+        &["explain", "--", probe_cmd[0], probe_cmd[1], probe_cmd[2]],
+        &[("DATASETS_A", "one"), ("DATASETS_LOCK", "v1")],
+    );
+    assert_eq!(ex_miss.status.code(), Some(0));
+    let ex_miss_out = String::from_utf8_lossy(&ex_miss.stdout);
+    assert!(
+        ex_miss_out.contains("Status:     MISS")
+            && ex_miss_out.contains("DATASETS_A=<")
+            && !ex_miss_out.contains("DATASETS_LOCK")
+            && ex_miss_out.contains("unmatched ignore: dcos/**"),
+        "explain={ex_miss_out}"
+    );
+
+    // Store with DATASETS_LOCK=v1, then verify DATASETS_LOCK=v2 still hits (excluded!).
+    let p1 = run_dejatest_with_env(
+        wt,
+        &["--verbose", "--", probe_cmd[0], probe_cmd[1], probe_cmd[2]],
+        &[("DATASETS_A", "one"), ("DATASETS_LOCK", "v1")],
+    );
+    assert!(
+        String::from_utf8_lossy(&p1.stderr).contains("unmatched ignore: dcos/**"),
+        "stderr={}",
+        String::from_utf8_lossy(&p1.stderr)
+    );
+    let p2 = run_dejatest_with_env(
+        wt,
+        &["--", probe_cmd[0], probe_cmd[1], probe_cmd[2]],
+        &[("DATASETS_A", "one"), ("DATASETS_LOCK", "v2")],
+    );
+    assert!(
+        String::from_utf8_lossy(&p2.stderr).contains("dejatest: cached"),
+        "!DATASETS_LOCK must exclude variable from cache key"
+    );
+
+    // `dejatest explain` now reports HIT without running the command, never echoes raw args,
+    // and respects `DEJATEST_ACTIVE=1` for nested runs.
+    let ex_hit = run_dejatest_with_env(
+        wt,
+        &["explain", "--", probe_cmd[0], probe_cmd[1], probe_cmd[2]],
+        &[("DATASETS_A", "one"), ("DATASETS_LOCK", "v3")],
+    );
+    assert_eq!(ex_hit.status.code(), Some(0));
+    let ex_hit_out = String::from_utf8_lossy(&ex_hit.stdout);
+    assert!(
+        ex_hit_out.contains("Status:     HIT")
+            && ex_hit_out.contains("Command:    sh (+2 args)")
+            && !ex_hit_out.contains("cat app.txt"),
+        "explain={ex_hit_out}"
+    );
+    let ex_nested = run_dejatest_with_env(
+        wt,
+        &["explain", "--", probe_cmd[0], probe_cmd[1], probe_cmd[2]],
+        &[("DEJATEST_ACTIVE", "1")],
+    );
+    assert_eq!(ex_nested.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&ex_nested.stdout)
+            .contains("Status:     uncached (nested dejatest run)"),
+        "explain={}",
+        String::from_utf8_lossy(&ex_nested.stdout)
+    );
+
+    // Nearest-pass comparison: store plain run, then CI=1 run, edit app.txt, then run BOTH
+    // plain AND CI=1 -> each mode blames only `app.txt`, NOT `CI`.
+    fs::write(local_cfg, "env = [\"DATASETS_*\"]\n").unwrap();
+    let near_cmd = ["sh", "-c", "printf '%s:%s\\n' \"$(cat app.txt)\" \"$CI\""];
+    assert_eq!(
+        run_dejatest(wt, &["--", near_cmd[0], near_cmd[1], near_cmd[2]])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_dejatest_with_env(
+            wt,
+            &["--", near_cmd[0], near_cmd[1], near_cmd[2]],
+            &[("CI", "1")],
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    fs::write(wt.join("app.txt"), "nearest-v2\n").unwrap();
+    let near_plain = run_dejatest(
+        wt,
+        &["--verbose", "--", near_cmd[0], near_cmd[1], near_cmd[2]],
+    );
+    let near_plain_err = String::from_utf8_lossy(&near_plain.stderr);
+    assert!(
+        near_plain_err.contains("dejatest: miss (tree changed: app.txt)")
+            && !near_plain_err.contains("env changed"),
+        "first mode should blame only app.txt: stderr={near_plain_err:?}"
+    );
+    let near_ci = run_dejatest_with_env(
+        wt,
+        &["--verbose", "--", near_cmd[0], near_cmd[1], near_cmd[2]],
+        &[("CI", "1")],
+    );
+    let near_ci_err = String::from_utf8_lossy(&near_ci.stderr);
+    assert!(
+        near_ci_err.contains("dejatest: miss (tree changed: app.txt)")
+            && !near_ci_err.contains("env changed"),
+        "second alternating mode should also blame only app.txt: stderr={near_ci_err:?}"
+    );
 }
 
 fn assert_local_config_dirty_and_verbose_context(wt: &Path, local_cfg: &Path) {

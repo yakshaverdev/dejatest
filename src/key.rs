@@ -187,20 +187,43 @@ pub fn collect_default_env() -> Vec<(OsString, Option<OsString>)> {
     collect_env(&[])
 }
 
-/// Snapshot [`DEFAULT_ENV_VARS`] plus `extra_specs` (exact names and `*` globs).
+/// Snapshot [`DEFAULT_ENV_VARS`] plus `extra_specs` (exact names, `*` globs,
+/// and `!` exclusions).
 ///
 /// Exact names are always recorded (preserving unset vs empty). Glob patterns
 /// match against currently set process variables, excluding internal
-/// `DEJATEST_*` control variables.
+/// `DEJATEST_*` control variables. Leading `!` entries exclude matching names
+/// from both globs and built-in defaults.
 #[must_use]
 pub fn collect_env(extra_specs: &[String]) -> Vec<(OsString, Option<OsString>)> {
-    let has_globs = extra_specs.iter().any(|s| s.contains('*'));
-    if !has_globs {
+    let has_pos_globs = extra_specs
+        .iter()
+        .any(|s| !s.starts_with('!') && s.contains('*'));
+    if !has_pos_globs {
+        let mut neg_exact: Vec<&[u8]> = Vec::new();
+        let mut neg_globs: Vec<&[u8]> = Vec::new();
+        for spec in extra_specs {
+            if let Some(rest) = spec.strip_prefix('!') {
+                if rest.contains('*') {
+                    neg_globs.push(rest.as_bytes());
+                } else {
+                    neg_exact.push(rest.as_bytes());
+                }
+            }
+        }
+        let is_excluded = |raw: &[u8]| {
+            neg_exact.contains(&raw) || neg_globs.iter().any(|pat| wildcard_match(pat, raw))
+        };
         let mut out: BTreeMap<OsString, Option<OsString>> = BTreeMap::new();
         for &name in DEFAULT_ENV_VARS {
-            out.insert(OsString::from(name), env::var_os(name));
+            if !is_excluded(name.as_bytes()) {
+                out.insert(OsString::from(name), env::var_os(name));
+            }
         }
         for name in extra_specs {
+            if name.starts_with('!') || is_excluded(name.as_bytes()) {
+                continue;
+            }
             out.entry(OsString::from(name))
                 .or_insert_with(|| env::var_os(name));
         }
@@ -221,8 +244,33 @@ pub fn collect_env_from(
         env_lookup.insert(k.as_os_str(), v.as_os_str());
     }
 
+    let mut pos_exact: Vec<&str> = Vec::new();
+    let mut pos_globs: Vec<&[u8]> = Vec::new();
+    let mut neg_exact: Vec<&[u8]> = Vec::new();
+    let mut neg_globs: Vec<&[u8]> = Vec::new();
+    for spec in extra_specs {
+        if let Some(rest) = spec.strip_prefix('!') {
+            if rest.contains('*') {
+                neg_globs.push(rest.as_bytes());
+            } else {
+                neg_exact.push(rest.as_bytes());
+            }
+        } else if spec.contains('*') {
+            pos_globs.push(spec.as_bytes());
+        } else {
+            pos_exact.push(spec.as_str());
+        }
+    }
+
+    let is_excluded = |raw: &[u8]| {
+        neg_exact.contains(&raw) || neg_globs.iter().any(|pat| wildcard_match(pat, raw))
+    };
+
     let mut out: BTreeMap<OsString, Option<OsString>> = BTreeMap::new();
     for &name in DEFAULT_ENV_VARS {
+        if is_excluded(name.as_bytes()) {
+            continue;
+        }
         let key = OsStr::new(name);
         out.insert(
             key.to_os_string(),
@@ -230,27 +278,26 @@ pub fn collect_env_from(
         );
     }
 
-    let mut globs: Vec<&[u8]> = Vec::new();
-    for spec in extra_specs {
-        if spec.contains('*') {
-            globs.push(spec.as_bytes());
-        } else {
-            let key = OsStr::new(spec);
-            out.entry(key.to_os_string())
-                .or_insert_with(|| env_lookup.get(key).map(|v| (*v).to_os_string()));
+    for spec in pos_exact {
+        if is_excluded(spec.as_bytes()) {
+            continue;
         }
+        let key = OsStr::new(spec);
+        out.entry(key.to_os_string())
+            .or_insert_with(|| env_lookup.get(key).map(|v| (*v).to_os_string()));
     }
 
-    if !globs.is_empty() {
+    if !pos_globs.is_empty() {
         for (name, val) in process_env {
             let raw = name.as_encoded_bytes();
             if INTERNAL_CONTROL_ENV_VARS
                 .iter()
                 .any(|&v| v.as_bytes() == raw)
+                || is_excluded(raw)
             {
                 continue;
             }
-            if globs.iter().any(|pat| wildcard_match(pat, raw)) {
+            if pos_globs.iter().any(|pat| wildcard_match(pat, raw)) {
                 out.insert(name.clone(), Some(val.clone()));
             }
         }
@@ -611,19 +658,26 @@ mod tests {
             );
         }
 
-        // Wildcard env collection matches prefix/suffix/middle globs and skips DEJATEST_* controls.
+        // Wildcard env collection matches prefix/suffix/middle globs, respects `!` exclusions,
+        // and skips DEJATEST_* controls.
         let fake_env = vec![
+            (OsString::from("CI"), OsString::from("true")),
             (OsString::from("DATASETS_DIR"), OsString::from("/data")),
+            (OsString::from("DATASETS_LOCK"), OsString::from("1")),
             (OsString::from("DATASETS_*X"), OsString::from("star")),
             (OsString::from("REDIS_URL"), OsString::from("redis://1")),
             (OsString::from("APP_PROD_KEY"), OsString::from("k1")),
+            (OsString::from("APP_TMP_KEY"), OsString::from("skip")),
             (OsString::from("UNRELATED"), OsString::from("x")),
             (OsString::from("DEJATEST_VERBOSE"), OsString::from("1")),
         ];
         let specs = vec![
             "DATASETS_*".to_string(),
+            "!DATASETS_LOCK".to_string(),
             "*_URL".to_string(),
             "APP_*_KEY".to_string(),
+            "!APP_TMP_*".to_string(),
+            "!CI".to_string(),
             "*_VERBOSE".to_string(),
             "EXACT_MISSING".to_string(),
         ];
@@ -635,9 +689,12 @@ mod tests {
                 .map(|(_, val)| val.clone())
         };
         assert_eq!(lookup("DATASETS_DIR"), Some(Some(OsString::from("/data"))));
+        assert_eq!(lookup("DATASETS_LOCK"), None);
         assert_eq!(lookup("DATASETS_*X"), Some(Some(OsString::from("star"))));
         assert_eq!(lookup("REDIS_URL"), Some(Some(OsString::from("redis://1"))));
         assert_eq!(lookup("APP_PROD_KEY"), Some(Some(OsString::from("k1"))));
+        assert_eq!(lookup("APP_TMP_KEY"), None);
+        assert_eq!(lookup("CI"), None);
         assert_eq!(lookup("EXACT_MISSING"), Some(None));
         assert_eq!(lookup("UNRELATED"), None);
         assert_eq!(lookup("DEJATEST_VERBOSE"), None);

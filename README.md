@@ -56,7 +56,8 @@ Flags and subcommands:
 dejatest --fresh -- pytest            # force a rerun and replace the cached result
 dejatest --verbose -- pytest          # explain misses and show key context (cwd, scope, env)
 dejatest --scope @backend -- pytest   # hash only paths in a named scope or literal path (repeatable)
-dejatest stats                        # hit rate, time saved, and per-command runtimes
+dejatest explain -- pytest            # dry-run: show hit/miss, key inputs, and config warnings
+dejatest stats [--reset]              # hit rate, time saved, and per-command runtimes
 dejatest setup                        # print agent setup instructions
 ```
 
@@ -67,7 +68,7 @@ Env overrides (handy behind `make test` or `package.json` scripts): `DEJATEST_FR
 Optional `.dejatest.toml` at the repo root, or personal `<git-common-dir>/dejatest/config.toml` (shared across worktrees, invisible to git; if both exist, lists are merged and the shorter `max_age` wins):
 
 ```toml
-env = ["DB_URL", "DATASETS_*"]      # extra env vars or `*` globs in the cache key
+env = ["DB_URL", "DATASETS_*", "!DATASETS_LOCK"] # extra env vars or `*` globs (`!` excludes)
 files = [".env"]                    # gitignored files to hash into the key
 ignore = ["docs/", "**/*.md"]       # repo-relative globs excluded (`!` exceptions always win, never un-ignore .gitignore)
 max_age = "24h"                     # optional expiry (s, m, h, d)

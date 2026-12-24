@@ -47,6 +47,10 @@ impl From<RunOutcome> for EventOutcome {
 pub struct RunEvent {
     pub ts_unix_secs: u64,
     pub outcome: EventOutcome,
+    /// True when the run was forced via `--fresh` / `DEJATEST_FRESH`, even if it
+    /// ended up dirty, truncated, failed, or interrupted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub forced: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub rel_cwd: String,
     /// Hex-encoded raw directory bytes when `rel_cwd` is not valid UTF-8 so
@@ -63,6 +67,7 @@ impl RunEvent {
     #[must_use]
     pub fn new(
         outcome: RunOutcome,
+        forced: bool,
         rel_cwd: &Path,
         command: &[OsString],
         exit_code: i32,
@@ -75,6 +80,7 @@ impl RunEvent {
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
             outcome: outcome.into(),
+            forced: forced || outcome == RunOutcome::FreshStored,
             rel_cwd: rel_cwd_display,
             rel_cwd_raw_hex,
             command: format_command_label(command),
@@ -178,6 +184,22 @@ impl EventLog {
         Ok(events)
     }
 
+    pub fn reset(&self) -> io::Result<()> {
+        fs::create_dir_all(self.root.join("locks"))?;
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(self.lock_path())?;
+        lock_file.lock()?;
+        match fs::remove_file(self.log_path()) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     fn trim_locked(&self, path: &Path) -> io::Result<()> {
         let max_read = self.max_bytes.saturating_mul(2).max(64 * 1024);
         let raw = read_bounded_tail(path, max_read)?;
@@ -259,6 +281,7 @@ pub struct CommandStats {
     pub rel_cwd: String,
     pub command: String,
     pub hits: u64,
+    pub eligible: u64,
     pub total: u64,
     pub saved_ms: u64,
     pub real_runs: u64,
@@ -334,6 +357,7 @@ impl StatsSummary {
                     rel_cwd: ev.rel_cwd.clone(),
                     command: ev.command.clone(),
                     hits: 0,
+                    eligible: 0,
                     total: 0,
                     saved_ms: 0,
                     real_runs: 0,
@@ -346,10 +370,23 @@ impl StatsSummary {
                 hits += 1;
                 saved_ms = saved_ms.saturating_add(ev.saved_ms);
                 entry.hits += 1;
+                entry.eligible += 1;
                 entry.saved_ms = entry.saved_ms.saturating_add(ev.saved_ms);
             } else {
-                misses += 1;
                 spent_ms = spent_ms.saturating_add(ev.duration_ms);
+                // Count only non-forced eligible cache attempts (normal misses, dirty,
+                // truncated) toward hit-rate denominator; forced (`--fresh`), failed,
+                // interrupted, and uncached runs could not have hit the cache.
+                let is_forced = ev.forced || ev.outcome == EventOutcome::Fresh;
+                if !is_forced
+                    && matches!(
+                        ev.outcome,
+                        EventOutcome::Miss | EventOutcome::Dirty | EventOutcome::Truncated
+                    )
+                {
+                    misses += 1;
+                    entry.eligible += 1;
+                }
                 // Exclude failed and interrupted runs from Avg/Last so fast failures
                 // or Ctrl-C don't skew passing suite timing.
                 if !matches!(ev.outcome, EventOutcome::Interrupted | EventOutcome::Failed) {
@@ -357,14 +394,16 @@ impl StatsSummary {
                     entry.real_total_ms = entry.real_total_ms.saturating_add(ev.duration_ms);
                     entry.last_real_ms = Some(ev.duration_ms);
                 }
+                if is_forced {
+                    fresh += 1;
+                }
                 match ev.outcome {
-                    EventOutcome::Fresh => fresh += 1,
                     EventOutcome::Failed => failed += 1,
                     EventOutcome::Dirty => dirty += 1,
                     EventOutcome::Interrupted => interrupted += 1,
                     EventOutcome::Truncated => truncated += 1,
                     EventOutcome::Uncached => uncached += 1,
-                    EventOutcome::Hit | EventOutcome::Miss => {}
+                    EventOutcome::Hit | EventOutcome::Miss | EventOutcome::Fresh => {}
                 }
             }
         }
@@ -400,10 +439,15 @@ impl StatsSummary {
         }
 
         let mut out = String::new();
-        let rate = hit_rate_pct(self.hits, self.total_runs);
+        let eligible = self.hits.saturating_add(self.misses);
+        let rate_text = if eligible == 0 {
+            "-".to_string()
+        } else {
+            format!("{:.1}%", hit_rate_pct(self.hits, eligible))
+        };
         let _ = writeln!(
             out,
-            "Runs:       {} ({} hits, {} misses, {rate:.1}% hit rate)",
+            "Runs:       {} ({} hits, {} misses, {rate_text} hit rate)",
             self.total_runs, self.hits, self.misses
         );
         let _ = writeln!(
@@ -439,7 +483,7 @@ impl StatsSummary {
             .max(7);
         let hits_width = self.commands[..shown]
             .iter()
-            .map(|c| format!("{}/{}", c.hits, c.total).len())
+            .map(|c| format!("{}/{}", c.hits, c.eligible).len())
             .max()
             .unwrap_or(7)
             .max(7);
@@ -451,8 +495,12 @@ impl StatsSummary {
         );
         for cmd in &self.commands[..shown] {
             let label = cmd.display_label(44);
-            let hits_col = format!("{}/{}", cmd.hits, cmd.total);
-            let rate_col = format!("{:.1}%", hit_rate_pct(cmd.hits, cmd.total));
+            let hits_col = format!("{}/{}", cmd.hits, cmd.eligible);
+            let rate_col = if cmd.eligible == 0 {
+                "-".to_string()
+            } else {
+                format!("{:.1}%", hit_rate_pct(cmd.hits, cmd.eligible))
+            };
             let saved_col = format_duration(Duration::from_millis(cmd.saved_ms));
             let avg_col = cmd.avg_real_ms().map_or_else(
                 || "-".into(),
@@ -566,6 +614,7 @@ mod tests {
         let cmd: Vec<OsString> = args.iter().map(OsString::from).collect();
         RunEvent::new(
             outcome,
+            false,
             Path::new(rel_cwd),
             &cmd,
             0,
@@ -658,7 +707,11 @@ mod tests {
         );
 
         let rendered = summary.render();
-        assert!(rendered.contains("9 (1 hits, 8 misses"), "{rendered}");
+        // 9 total runs: 1 hit, 6 eligible misses (miss+dirty+plugins+legacy+2 echo), 1 failed, 1 interrupted.
+        assert!(
+            rendered.contains("9 (1 hits, 6 misses, 14.3% hit rate)"),
+            "{rendered}"
+        );
         assert!(rendered.contains("legacy-cmd"), "{rendered}");
         assert!(
             rendered.contains("1 failed, 1 dirty, 1 interrupted"),
@@ -679,6 +732,10 @@ mod tests {
             Some("newest-cmd")
         );
         assert!(fs::metadata(tight.log_path()).unwrap().len() <= 450);
+
+        // Reset clears recorded events cleanly.
+        tight.reset().unwrap();
+        assert_eq!(tight.read_all().unwrap(), Vec::<RunEvent>::new());
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -714,12 +771,30 @@ mod tests {
             "long dir must left-truncate to keep command visible: {dir_rendered}"
         );
 
+        // Forced (`--fresh`) dirty run must not count as an eligible miss (`-` hit rate).
+        let forced_dirty = RunEvent::new(
+            RunOutcome::DirtyTree,
+            true,
+            Path::new(""),
+            &[OsString::from("pytest")],
+            0,
+            Duration::from_millis(100),
+            Duration::ZERO,
+        );
+        let fd_rendered = StatsSummary::from_events(&[forced_dirty]).render();
+        assert!(
+            fd_rendered.contains("1 (0 hits, 0 misses, - hit rate)")
+                && fd_rendered.contains("1 dirty, 1 fresh"),
+            "{fd_rendered}"
+        );
+
         #[cfg(unix)]
         {
             use std::ffi::OsStr;
             use std::os::unix::ffi::OsStrExt;
             let e1 = RunEvent::new(
                 RunOutcome::MissStored,
+                false,
                 Path::new(OsStr::from_bytes(b"a\xff/")),
                 &[OsString::from("true")],
                 0,
@@ -728,6 +803,7 @@ mod tests {
             );
             let e2 = RunEvent::new(
                 RunOutcome::MissStored,
+                false,
                 Path::new(OsStr::from_bytes(b"a\xfe/")),
                 &[OsString::from("true")],
                 0,

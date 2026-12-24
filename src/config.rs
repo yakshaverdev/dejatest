@@ -70,12 +70,13 @@ pub struct RepoConfig {
 }
 
 impl RepoConfig {
-    /// Return only the wildcard patterns (entries containing `*`) from `env`.
+    /// Return wildcard patterns (`*`) and `!` exclusion rules from `env` that
+    /// alter which variables are hashed into the cache key.
     #[must_use]
     pub fn env_patterns(&self) -> Vec<String> {
         self.env
             .iter()
-            .filter(|entry| entry.contains('*'))
+            .filter(|entry| entry.contains('*') || entry.starts_with('!'))
             .cloned()
             .collect()
     }
@@ -524,16 +525,36 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
             reason: "variable name or pattern cannot contain `=` or NUL",
         });
     }
-    if INTERNAL_CONTROL_ENV_VARS.contains(&raw) {
+    let (negated, inner) = match raw.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    if inner.is_empty() {
         return Err(ConfigError::InvalidField {
             label,
             field: "env",
             value: raw.to_string(),
-            reason: "internal dejatest control variable cannot be added to cache key",
+            reason: "negated variable name or pattern cannot be empty",
         });
     }
-    if raw.contains('*') {
-        if raw.bytes().all(|b| b == b'*') {
+    if inner.starts_with('!') {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "env",
+            value: raw.to_string(),
+            reason: "entry cannot start with `!!`",
+        });
+    }
+    if INTERNAL_CONTROL_ENV_VARS.contains(&inner) {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "env",
+            value: raw.to_string(),
+            reason: "internal dejatest control variable cannot be configured in `env`",
+        });
+    }
+    let normalized = if inner.contains('*') {
+        if inner.bytes().all(|b| b == b'*') {
             return Err(ConfigError::InvalidField {
                 label,
                 field: "env",
@@ -542,9 +563,9 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
             });
         }
         // Collapse repeated `*` into a single `*` so `APP_**` and `APP_*` normalize identically.
-        let mut collapsed = String::with_capacity(raw.len());
+        let mut collapsed = String::with_capacity(inner.len());
         let mut prev_star = false;
-        for ch in raw.chars() {
+        for ch in inner.chars() {
             if ch == '*' {
                 if !prev_star {
                     collapsed.push('*');
@@ -555,9 +576,15 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
                 prev_star = false;
             }
         }
-        return Ok(collapsed);
+        collapsed
+    } else {
+        inner.to_string()
+    };
+    if negated {
+        Ok(format!("!{normalized}"))
+    } else {
+        Ok(normalized)
     }
-    Ok(raw.to_string())
 }
 
 fn parse_max_age(raw: &str, label: &'static str) -> Result<Duration, ConfigError> {
@@ -1282,7 +1309,7 @@ mod tests {
         fs::write(
             tmp.0.join(CONFIG_FILE_NAME),
             r#"
-env = ["REDIS_URL", "DB_URL", "DB_URL", "DATASETS_**"]
+env = ["REDIS_URL", "DB_URL", "DB_URL", "DATASETS_**", "!DATASETS_LOCK", "!APP_**_TMP"]
 files = ["./.env", "sub/local.env", ".env"]
 ignore = ["./docs/", "**/*.md", "docs/"]
 max_age = "24h"
@@ -1297,8 +1324,20 @@ all_slash = ["./"]
         let loaded = RepoConfig::load(&tmp.0).unwrap();
         assert!(loaded.digests.repo.is_some());
         assert!(loaded.digests.local.is_none());
-        assert_eq!(loaded.config.env, vec!["DATASETS_*", "DB_URL", "REDIS_URL"]);
-        assert_eq!(loaded.config.env_patterns(), vec!["DATASETS_*"]);
+        assert_eq!(
+            loaded.config.env,
+            vec![
+                "!APP_*_TMP",
+                "!DATASETS_LOCK",
+                "DATASETS_*",
+                "DB_URL",
+                "REDIS_URL",
+            ]
+        );
+        assert_eq!(
+            loaded.config.env_patterns(),
+            vec!["!APP_*_TMP", "!DATASETS_LOCK", "DATASETS_*"]
+        );
         assert_eq!(
             loaded.config.files,
             vec![PathBuf::from(".env"), PathBuf::from("sub/local.env")]
@@ -1348,7 +1387,14 @@ web = ["apps/web/"]
         assert!(merged.digests.local.is_some());
         assert_eq!(
             merged.config.env,
-            vec!["API_KEY", "DATASETS_*", "DB_URL", "REDIS_URL"]
+            vec![
+                "!APP_*_TMP",
+                "!DATASETS_LOCK",
+                "API_KEY",
+                "DATASETS_*",
+                "DB_URL",
+                "REDIS_URL",
+            ]
         );
         assert_eq!(
             merged.config.files,
@@ -1404,7 +1450,14 @@ web = ["apps/web/"]
             ("env with equals", r#"env = ["A=B"]"#),
             ("wildcard-only env", r#"env = ["*"]"#),
             ("double-wildcard-only env", r#"env = ["**"]"#),
+            ("bare bang env", r#"env = ["!"]"#),
+            ("double bang env", r#"env = ["!!FOO"]"#),
+            ("negated wildcard-only env", r#"env = ["!*"]"#),
             ("internal control env", r#"env = ["DEJATEST_VERBOSE"]"#),
+            (
+                "negated internal control env",
+                r#"env = ["!DEJATEST_VERBOSE"]"#,
+            ),
             ("escaping file", r#"files = ["../secret"]"#),
             ("absolute file", r#"files = ["/etc/passwd"]"#),
             ("dot file", r#"files = ["."]"#),

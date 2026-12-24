@@ -3,7 +3,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
-use dejatest::cache::{RunOptions, execute_cached_to_exit_code};
+use dejatest::cache::{RunOptions, execute_cached_to_exit_code, explain_command_to_exit_code};
 use dejatest::cli::{Action, Cli};
 use dejatest::git::GitRepo;
 use dejatest::stats::{EventLog, StatsSummary};
@@ -38,11 +38,17 @@ fn main() -> ExitCode {
             };
             execute_cached_to_exit_code(&command, &cwd, &options)
         }
-        Action::Stats => {
+        Action::Stats { reset } => {
             let Some(cwd) = current_dir_or_report() else {
                 return ExitCode::from(1);
             };
-            run_stats(&cwd)
+            run_stats(&cwd, reset)
+        }
+        Action::Explain { scopes, command } => {
+            let Some(cwd) = current_dir_or_report() else {
+                return ExitCode::from(1);
+            };
+            explain_command_to_exit_code(&command, &cwd, &scopes)
         }
     }
 }
@@ -74,7 +80,7 @@ fn run_setup() -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn run_stats(cwd: &std::path::Path) -> ExitCode {
+fn run_stats(cwd: &std::path::Path, reset: bool) -> ExitCode {
     let common_dir = match GitRepo::discover_common_dir(cwd) {
         Ok(dir) => dir,
         Err(err) => {
@@ -84,6 +90,21 @@ fn run_stats(cwd: &std::path::Path) -> ExitCode {
     };
 
     let log = EventLog::for_common_dir(&common_dir);
+    if reset {
+        if let Err(err) = log.reset() {
+            let _ = writeln!(io::stderr(), "dejatest: failed to reset stats log: {err}");
+            return ExitCode::from(1);
+        }
+        let mut stdout = io::stdout();
+        if let Err(err) = stdout.write_all(b"Cleared dejatest stats for this repository.\n")
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            let _ = writeln!(io::stderr(), "dejatest: failed to write stats: {err}");
+            return ExitCode::from(1);
+        }
+        return ExitCode::SUCCESS;
+    }
+
     let events = match log.read_all() {
         Ok(events) => events,
         Err(err) => {

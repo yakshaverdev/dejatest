@@ -35,7 +35,21 @@ pub struct Cli {
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
     /// Show cache hit rate and time saved for this repository
-    Stats,
+    Stats {
+        /// Clear recorded statistics for this repository
+        #[arg(long)]
+        reset: bool,
+    },
+    /// Explain whether a command would hit or miss the cache without running it
+    Explain {
+        /// Limit the working-tree hash to specific path(s) or `@name` from `[scopes]` (repeatable)
+        #[arg(long = "scope", value_name = "PATH|@NAME")]
+        scopes: Vec<OsString>,
+
+        /// Test command and arguments to inspect (after `--`)
+        #[arg(last = true, required = true, value_name = "CMD")]
+        command: Vec<OsString>,
+    },
     /// Print setup instructions for a coding agent
     Setup,
 }
@@ -48,17 +62,37 @@ pub enum Action {
         scopes: Vec<OsString>,
         command: Vec<OsString>,
     },
-    Stats,
+    Stats {
+        reset: bool,
+    },
+    Explain {
+        scopes: Vec<OsString>,
+        command: Vec<OsString>,
+    },
     Setup,
 }
 
 impl Cli {
     pub fn into_action(self) -> Result<Action, String> {
         if let Some(subcommand) = self.subcommand {
-            return Ok(match subcommand {
-                Command::Stats => Action::Stats,
-                Command::Setup => Action::Setup,
-            });
+            return match subcommand {
+                Command::Stats { reset } => Ok(Action::Stats { reset }),
+                Command::Explain { scopes, command } => {
+                    if scopes.iter().any(|s| s.is_empty()) {
+                        return Err(
+                            "empty --scope path; pass a non-empty file or directory path".into(),
+                        );
+                    }
+                    if command.first().is_none_or(|arg| arg.is_empty()) {
+                        return Err(
+                            "missing or empty command; usage: dejatest explain [--scope <path>]... -- <cmd> [args...]"
+                                .into(),
+                        );
+                    }
+                    Ok(Action::Explain { scopes, command })
+                }
+                Command::Setup => Ok(Action::Setup),
+            };
         }
 
         if self.scopes.iter().any(|s| s.is_empty()) {
@@ -144,7 +178,24 @@ mod tests {
                 &["dejatest", "--", "echo", ""],
                 run_action(false, false, &[], &["echo", ""]),
             ),
-            ("stats subcommand", &["dejatest", "stats"], Action::Stats),
+            (
+                "stats subcommand",
+                &["dejatest", "stats"],
+                Action::Stats { reset: false },
+            ),
+            (
+                "stats reset subcommand",
+                &["dejatest", "stats", "--reset"],
+                Action::Stats { reset: true },
+            ),
+            (
+                "explain subcommand with scope",
+                &["dejatest", "explain", "--scope", "@backend", "--", "pytest"],
+                Action::Explain {
+                    scopes: os_vec(&["@backend"]),
+                    command: os_vec(&["pytest"]),
+                },
+            ),
             ("setup subcommand", &["dejatest", "setup"], Action::Setup),
         ];
 

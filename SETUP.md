@@ -6,7 +6,11 @@ Follow these steps to configure `dejatest` in this repository.
 
 First check whether `.dejatest.toml`, `<git-common-dir>/dejatest/config.toml`, or existing agent instructions already configure `dejatest`:
 
-- **Already configured** — audit and update the existing setup (skip re-asking local-only vs shared unless the user wants to switch modes).
+- **Already configured** — skip asking local-only vs shared (unless the user wants to switch modes) and run this audit checklist:
+  1. Compare `env` in config against env vars tests currently read in code/CI (use `!NAME` or `!GLOB*` to exclude noisy vars matched by a wildcard).
+  2. Check for new test suites or monorepo packages that need entries in `[scopes]` or agent notes.
+  3. Run `dejatest explain [--scope ...] -- <cmd>` on each configured command to verify scopes and matched env vars, and run `dejatest explain` once **without `--scope`** to check repo-level `ignore` rules for `unmatched ignore:` warnings (scoped runs skip repo-wide ignore checks).
+  4. Re-verify a real `stored` → `cached` hit on each command.
 - **First-time setup** — before editing any files, ask the user which setup they want:
   - **Local-only** — touches zero tracked files (best for shared team or open-source repos where only you use `dejatest`).
   - **Shared repo** — commits `.dejatest.toml` and wraps the repo's test entrypoints for everyone.
@@ -26,14 +30,15 @@ Zero config is required if the defaults already work. If you need custom inputs,
 
 - **Local-only:** `<git-common-dir>/dejatest/config.toml` (find `<git-common-dir>` via `git rev-parse --git-common-dir`; shared across all worktrees and invisible to git).
 - **Shared repo:** `.dejatest.toml` at the repository root.
+- **Merging & migrating local → shared:** if both files exist, lists (`env`, `files`, `ignore`, `[scopes]`) are merged as unions and the shorter `max_age` wins. When moving from local-only to shared, commit `.dejatest.toml` first and do **not** delete `<git-common-dir>/dejatest/config.toml` until other active worktrees have `.dejatest.toml` checked out.
 
 Supported fields (all optional):
 
 ```toml
-env = ["DB_URL", "APP_*"]        # extra env vars or `*` globs in the cache key
-files = [".env"]                 # repo-relative gitignored regular files (not directories)
-ignore = ["docs/", "!docs/fixtures/"] # repo-relative globs excluded (`!` re-includes)
-max_age = "24h"                  # optional expiry (s, m, h, d) for date-sensitive tests
+env = ["DB_URL", "APP_*", "!APP_LOCK"] # extra env vars or `*` globs (`!` excludes)
+files = [".env"]                       # repo-relative gitignored regular files (not directories)
+ignore = ["docs/", "!docs/fixtures/"]  # repo-relative globs excluded (`!` re-includes)
+max_age = "24h"                        # optional expiry (s, m, h, d) for date-sensitive tests
 
 [scopes] # keep `[scopes]` last; entries are literal repo-relative paths (not globs)
 backend = ["backend/", "shared/", "pyproject.toml", "uv.lock"] # named scope for `--scope @backend`
@@ -72,5 +77,6 @@ Confirm:
 
 1. The first run passes and prints `dejatest: stored (...)`.
 2. The second run prints `dejatest: cached (...)` at the end of output and skips execution.
-3. The printed `env` / `cwd` / `scope` context matches how agents and scripts will run it (and no unexpected `missing files:` appear).
+3. The printed `env` / `cwd` / `scope` context matches how agents and scripts will run it (and no unexpected `missing files:` or `unmatched ignore:` warnings appear). You can also inspect any command without running it via `dejatest explain [--scope ...] -- <cmd>`.
 4. If the first run reports `dirty tree: ...`, inspect the listed paths: prevent commands from rewriting tracked files (such as lockfiles), or ignore stray generated files that are not test inputs, then re-verify.
+5. On a first-time setup only, you can optionally run `dejatest stats --reset` afterwards so setup probe runs do not skew repository stats (do not reset when auditing an existing setup).
