@@ -1024,6 +1024,102 @@ fn assert_miss_explanations_and_cwd_stats(wt: &Path, local_cfg: &Path) {
             && stats_out.contains("\nsh -c 'echo same-cmd' "),
         "stats must separate root and subdir runs: {stats_out}"
     );
+
+    assert_named_scopes(wt, local_cfg);
+}
+
+fn assert_named_scopes(wt: &Path, local_cfg: &Path) {
+    fs::write(
+        local_cfg,
+        "[scopes]\nbackend_pkg = [\"backend/\", \"app.txt\"]\n",
+    )
+    .unwrap();
+    fs::write(wt.join("outside.txt"), "o1\n").unwrap();
+    let cmd = ["sh", "-c", "cat backend/app.py"];
+
+    // Named scope `@backend_pkg` caches and shares key with equivalent literal `--scope` args.
+    let s1 = run_dejatest(
+        wt,
+        &["--scope", "@backend_pkg", "--", cmd[0], cmd[1], cmd[2]],
+    );
+    assert_eq!(s1.status.code(), Some(0));
+    let s2 = run_dejatest(
+        wt,
+        &[
+            "--scope", "backend", "--scope", "app.txt", "--", cmd[0], cmd[1], cmd[2],
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&s2.stderr).contains("dejatest: cached"),
+        "named scope and equivalent literal scopes must share cache entry"
+    );
+
+    // Editing a file outside `@backend_pkg` still hits; editing an included path misses.
+    fs::write(wt.join("outside.txt"), "o2\n").unwrap();
+    let s3 = run_dejatest(
+        wt,
+        &["--scope", "@backend_pkg", "--", cmd[0], cmd[1], cmd[2]],
+    );
+    assert!(String::from_utf8_lossy(&s3.stderr).contains("dejatest: cached"));
+
+    fs::write(wt.join("app.txt"), "in-named-scope\n").unwrap();
+    let s4 = run_dejatest(
+        wt,
+        &[
+            "--verbose",
+            "--scope",
+            "@backend_pkg",
+            "--",
+            cmd[0],
+            cmd[1],
+            cmd[2],
+        ],
+    );
+    assert!(
+        String::from_utf8_lossy(&s4.stderr).contains("dejatest: miss (tree changed: app.txt)"),
+        "stderr={}",
+        String::from_utf8_lossy(&s4.stderr)
+    );
+
+    // Works from a subdirectory (named scope paths are always repo-relative).
+    let sub = wt.join("subpkg");
+    let s_sub = run_dejatest(&sub, &["--scope", "@backend_pkg", "--", "sh", "-c", "true"]);
+    assert_eq!(s_sub.status.code(), Some(0));
+    let s_sub_hit = run_dejatest(&sub, &["--scope", "@backend_pkg", "--", "sh", "-c", "true"]);
+    assert!(String::from_utf8_lossy(&s_sub_hit.stderr).contains("dejatest: cached"));
+
+    // Unknown `@name` falls back to uncached with helpful hint (`./@name`).
+    let bad = run_dejatest(wt, &["--scope", "@nope", "--", "sh", "-c", "echo fallback"]);
+    assert_eq!(bad.status.code(), Some(0));
+    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    assert!(
+        bad_err.contains("unknown named scope") && bad_err.contains("./@nope"),
+        "stderr={bad_err:?}"
+    );
+
+    // Retargeting a nested symlink inside a symlink target (`selected -> active/file`,
+    // `active -> good` -> `bad`) invalidates even when both target files are in the scope.
+    fs::create_dir_all(wt.join("good")).unwrap();
+    fs::create_dir_all(wt.join("bad")).unwrap();
+    fs::write(wt.join("good/file"), "GOOD\n").unwrap();
+    fs::write(wt.join("bad/file"), "BAD\n").unwrap();
+    symlink("good", wt.join("active")).unwrap();
+    symlink("active/file", wt.join("selected")).unwrap();
+    fs::write(
+        local_cfg,
+        "[scopes]\nsym = [\"good/file\", \"bad/file\", \"selected\"]\n",
+    )
+    .unwrap();
+    let sym1 = run_dejatest(wt, &["--scope", "@sym", "--", "cat", "selected"]);
+    assert_eq!(String::from_utf8_lossy(&sym1.stdout), "GOOD\n");
+    let sym1_hit = run_dejatest(wt, &["--scope", "@sym", "--", "cat", "selected"]);
+    assert_eq!(String::from_utf8_lossy(&sym1_hit.stdout), "GOOD\n");
+    assert!(String::from_utf8_lossy(&sym1_hit.stderr).contains("dejatest: cached"));
+    let _ = fs::remove_file(wt.join("active"));
+    symlink("bad", wt.join("active")).unwrap();
+    let sym2 = run_dejatest(wt, &["--scope", "@sym", "--", "cat", "selected"]);
+    assert_eq!(String::from_utf8_lossy(&sym2.stdout), "BAD\n");
+    assert!(!String::from_utf8_lossy(&sym2.stderr).contains("dejatest: cached"));
 }
 
 fn assert_local_config_dirty_and_verbose_context(wt: &Path, local_cfg: &Path) {

@@ -20,8 +20,8 @@ pub struct Cli {
     #[arg(short = 'v', long)]
     pub verbose: bool,
 
-    /// Limit the working-tree hash to specific path(s) (repeatable)
-    #[arg(long = "scope", value_name = "PATH")]
+    /// Limit the working-tree hash to specific path(s) or `@name` from `[scopes]` (repeatable)
+    #[arg(long = "scope", value_name = "PATH|@NAME")]
     pub scopes: Vec<OsString>,
 
     /// Test command and arguments to execute (after `--`)

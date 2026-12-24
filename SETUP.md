@@ -34,6 +34,9 @@ env = ["DB_URL", "APP_*"]        # extra env vars or `*` globs in the cache key
 files = [".env"]                 # repo-relative gitignored regular files (not directories)
 ignore = ["docs/", "!docs/fixtures/"] # repo-relative globs excluded (`!` re-includes)
 max_age = "24h"                  # optional expiry (s, m, h, d) for date-sensitive tests
+
+[scopes] # keep `[scopes]` last; entries are literal repo-relative paths (not globs)
+backend = ["backend/", "shared/", "pyproject.toml", "uv.lock"] # named scope for `--scope @backend`
 ```
 
 ## 4. Wire up test commands
@@ -44,7 +47,7 @@ max_age = "24h"                  # optional expiry (s, m, h, d) for date-sensiti
 Guidelines:
 
 - Do not double-wrap an entrypoint that already calls `dejatest`.
-- Only use repeatable `--scope <path>` if you include **every** input the tests read (shared libraries, root config, lockfiles). If unsure, omit `--scope`.
+- Only use `--scope <path>` or named `[scopes]` (`--scope @name`) if you include **every** input the tests read (shared libraries, root config, lockfiles). In monorepos, prefer defining named `[scopes]` in config so callers only pass `--scope @name`. If unsure, omit `--scope`.
 - Keep env vars consistent between ad-hoc runs and wrapper scripts (for example `MIX_ENV=test`) so they share cache entries.
 - Do not wrap watch/interactive modes, stateful flags like `--lf`, or runs whose written files are needed afterwards (coverage reports, JUnit XML, build artifacts).
 - `dejatest` only sees git-visible files plus configured `files` and `env` — not live external services/APIs, clocks, git commit history or branch names, uncommitted submodule edits, or gitignored dependency folders (`node_modules`, `.venv`). Skip caching suites whose results depend on those (or use `max_age` where appropriate).

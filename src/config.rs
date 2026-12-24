@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
@@ -24,6 +24,9 @@ pub const LOCAL_CONFIG_DISPLAY_LABEL: &str = "<git-common-dir>/dejatest/config.t
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_EXTRA_FILES_COUNT: usize = 256;
+const MAX_NAMED_SCOPES: usize = 256;
+const MAX_PATHS_PER_SCOPE: usize = 256;
+const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_EXTRA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_EXTRA_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PROGRAM_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -63,6 +66,7 @@ pub struct RepoConfig {
     pub files: Vec<PathBuf>,
     pub ignore: Vec<IgnoreRule>,
     pub max_age: Option<Duration>,
+    pub scopes: BTreeMap<String, Vec<PathBuf>>,
 }
 
 impl RepoConfig {
@@ -102,6 +106,8 @@ struct RawRepoConfig {
     ignore: Vec<String>,
     #[serde(default)]
     max_age: Option<String>,
+    #[serde(default)]
+    scopes: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Debug)]
@@ -132,6 +138,9 @@ pub enum ConfigError {
     },
     ScopeNotFound {
         raw: String,
+    },
+    UnknownNamedScope {
+        name: String,
     },
     InvalidScope {
         raw: String,
@@ -168,6 +177,12 @@ impl fmt::Display for ConfigError {
                 write!(
                     f,
                     "invalid --scope `{raw}`: path does not exist in repository"
+                )
+            }
+            Self::UnknownNamedScope { name } => {
+                write!(
+                    f,
+                    "invalid --scope `@{name}`: unknown named scope (define `[scopes]` in config or use `./@{name}` for a literal path)"
                 )
             }
             Self::InvalidScope { raw, reason } => {
@@ -288,11 +303,36 @@ fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, Conf
         (Some(a), None) | (None, Some(a)) => Some(a),
         (None, None) => None,
     };
+    let mut scopes: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
+    for (name, paths) in repo.scopes.into_iter().chain(local.scopes) {
+        scopes.entry(name).or_default().extend(paths);
+    }
+    if scopes.len() > MAX_NAMED_SCOPES {
+        return Err(ConfigError::InvalidField {
+            label: LOCAL_CONFIG_DISPLAY_LABEL,
+            field: "scopes",
+            value: scopes.len().to_string(),
+            reason: "merged config has too many named scopes (maximum 256)",
+        });
+    }
+    let mut merged_scopes = BTreeMap::new();
+    for (name, paths) in scopes {
+        if paths.len() > MAX_PATHS_PER_SCOPE {
+            return Err(ConfigError::InvalidField {
+                label: LOCAL_CONFIG_DISPLAY_LABEL,
+                field: "scopes",
+                value: name,
+                reason: "merged named scope has too many paths (maximum 256)",
+            });
+        }
+        merged_scopes.insert(name, paths.into_iter().collect());
+    }
     Ok(RepoConfig {
         env: env.into_iter().collect(),
         files: files.into_iter().collect(),
         ignore: ignore.into_iter().collect(),
         max_age,
+        scopes: merged_scopes,
     })
 }
 
@@ -328,12 +368,143 @@ fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoCo
         None => None,
     };
 
+    if raw.scopes.len() > MAX_NAMED_SCOPES {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "scopes",
+            value: raw.scopes.len().to_string(),
+            reason: "too many named scopes (maximum 256)",
+        });
+    }
+    let mut scopes = BTreeMap::new();
+    for (name, raw_paths) in raw.scopes {
+        validate_scope_name(&name, label)?;
+        if raw_paths.is_empty() {
+            return Err(ConfigError::InvalidField {
+                label,
+                field: "scopes",
+                value: name,
+                reason: "named scope path list cannot be empty",
+            });
+        }
+        let mut path_set = BTreeSet::new();
+        for entry in raw_paths {
+            let norm = normalize_scope_entry(&entry, label)?;
+            if is_git_internal(&norm) {
+                return Err(ConfigError::InvalidField {
+                    label,
+                    field: "scopes",
+                    value: entry,
+                    reason: "named scope cannot include `.git`",
+                });
+            }
+            path_set.insert(norm);
+        }
+        if path_set.len() > MAX_PATHS_PER_SCOPE {
+            return Err(ConfigError::InvalidField {
+                label,
+                field: "scopes",
+                value: name,
+                reason: "named scope has too many paths (maximum 256)",
+            });
+        }
+        scopes.insert(name, path_set.into_iter().collect());
+    }
+
     Ok(RepoConfig {
         env: env_set.into_iter().collect(),
         files: files_set.into_iter().collect(),
         ignore: ignore_set.into_iter().collect(),
         max_age,
+        scopes,
     })
+}
+
+fn validate_scope_name(name: &str, label: &'static str) -> Result<(), ConfigError> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "scopes",
+            value: name.to_string(),
+            reason: "scope name must be 1 to 64 characters",
+        });
+    }
+    if name.starts_with('@') {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "scopes",
+            value: name.to_string(),
+            reason: "omit leading `@` in `[scopes]` (use `@name` only on `--scope`)",
+        });
+    }
+    if matches!(name, "env" | "files" | "ignore" | "max_age" | "scopes") {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "scopes",
+            value: name.to_string(),
+            reason: "reserved top-level config field; place it before `[scopes]`",
+        });
+    }
+    if !name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "scopes",
+            value: name.to_string(),
+            reason: "scope name may contain only ASCII letters, digits, `-`, and `_`",
+        });
+    }
+    Ok(())
+}
+
+fn normalize_scope_entry(raw: &str, label: &'static str) -> Result<PathBuf, ConfigError> {
+    if raw.is_empty() || raw.contains('\0') {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "scopes",
+            value: raw.to_string(),
+            reason: "path cannot be empty or contain NUL",
+        });
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "scopes",
+            value: raw.to_string(),
+            reason: "path must be relative to the repository root",
+        });
+    }
+    let mut normalized = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                return Err(ConfigError::InvalidField {
+                    label,
+                    field: "scopes",
+                    value: raw.to_string(),
+                    reason: "path cannot contain `..`",
+                });
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(ConfigError::InvalidField {
+                    label,
+                    field: "scopes",
+                    value: raw.to_string(),
+                    reason: "path must be relative to the repository root",
+                });
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        Ok(PathBuf::from("."))
+    } else {
+        Ok(normalized)
+    }
 }
 
 fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigError> {
@@ -559,15 +730,19 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     Ok(IgnoreRule { negated, pattern })
 }
 
-/// Resolve and validate CLI `--scope` paths relative to `repo.rel_cwd`.
+/// Resolve and validate CLI `--scope` paths (and `@name` named scopes from
+/// `[scopes]` in config).
 ///
-/// Canonicalizes on-disk paths so intermediate symlinks (`link/../input`) and
-/// final symlinks (`link -> backend`) always hash the real in-repository target
-/// (plus the symlink entry itself when inside the repo). Validates every scope
-/// before collapsing root coverage to an empty vector.
+/// Literal relative paths resolve against `repo.rel_cwd`; named scope paths
+/// always resolve relative to `repo.work_tree`. Canonicalizes on-disk paths so
+/// intermediate symlinks (`link/../input`) and final symlinks (`link -> backend`)
+/// always hash the real in-repository target (plus the symlink entry itself when
+/// inside the repo). Validates every scope before collapsing root coverage to an
+/// empty vector.
 pub fn resolve_scopes(
     raw_scopes: &[OsString],
     repo: &GitRepo,
+    named_scopes: &BTreeMap<String, Vec<PathBuf>>,
 ) -> Result<Vec<PathBuf>, ConfigError> {
     if raw_scopes.is_empty() {
         return Ok(Vec::new());
@@ -578,6 +753,7 @@ pub fn resolve_scopes(
         source,
     })?;
     let mut scopes = BTreeSet::new();
+    let mut seen_named: BTreeSet<&str> = BTreeSet::new();
     let mut covers_root = false;
 
     for raw in raw_scopes {
@@ -589,64 +765,57 @@ pub fn resolve_scopes(
             });
         }
 
+        if raw.as_encoded_bytes().starts_with(b"@") {
+            let Some(raw_str) = raw.to_str() else {
+                return Err(ConfigError::InvalidScope {
+                    raw: raw_display,
+                    reason: "named scope must be valid UTF-8 (use `./@<path>` for a literal path)",
+                });
+            };
+            let name = &raw_str[1..];
+            if name.is_empty() {
+                return Err(ConfigError::InvalidScope {
+                    raw: raw_display,
+                    reason: "named scope name after `@` cannot be empty",
+                });
+            }
+            if !seen_named.insert(name) {
+                continue;
+            }
+            let Some(entries) = named_scopes.get(name) else {
+                return Err(ConfigError::UnknownNamedScope {
+                    name: name.to_string(),
+                });
+            };
+            for rel in entries {
+                let candidate = repo.work_tree.join(rel);
+                let label = format!("@{name} ({})", rel.display());
+                resolve_scope_candidate(
+                    &candidate,
+                    &label,
+                    &repo.work_tree,
+                    &canonical_wt,
+                    &mut scopes,
+                    &mut covers_root,
+                )?;
+            }
+            continue;
+        }
+
         let path = Path::new(raw);
         let candidate = if path.is_absolute() {
             path.to_path_buf()
         } else {
             repo.work_tree.join(&repo.rel_cwd).join(path)
         };
-
-        let canonical_target = match fs::canonicalize(&candidate) {
-            Ok(p) => p,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                return Err(ConfigError::ScopeNotFound { raw: raw_display });
-            }
-            Err(source) => {
-                return Err(ConfigError::Io {
-                    path: candidate,
-                    source,
-                });
-            }
-        };
-
-        let resolved_rel = canonical_target
-            .strip_prefix(&canonical_wt)
-            .map(Path::to_path_buf)
-            .map_err(|_| ConfigError::ScopeOutsideRepo {
-                raw: raw_display.clone(),
-            })?;
-
-        if is_git_internal(&resolved_rel) {
-            return Err(ConfigError::InvalidScope {
-                raw: raw_display,
-                reason: "cannot scope to `.git`",
-            });
-        }
-
-        if resolved_rel.as_os_str().is_empty() {
-            covers_root = true;
-            continue;
-        }
-
-        scopes.insert(resolved_rel.clone());
-
-        // If the final path component itself is a symlink inside the repo
-        // (e.g. `--scope link` where `link -> backend`), include the symlink
-        // path too so retargeting `link` also invalidates the hash.
-        if let Ok(link_abs) = canonicalize_parent_for_scope(&candidate)
-            && let Ok(link_rel) = link_abs.strip_prefix(&canonical_wt)
-            && !link_rel.as_os_str().is_empty()
-            && link_rel != resolved_rel
-            && !is_git_internal(link_rel)
-            && fs::symlink_metadata(&link_abs).is_ok_and(|m| m.file_type().is_symlink())
-        {
-            scopes.insert(link_rel.to_path_buf());
-        }
+        resolve_scope_candidate(
+            &candidate,
+            &raw_display,
+            &repo.work_tree,
+            &canonical_wt,
+            &mut scopes,
+            &mut covers_root,
+        )?;
     }
 
     if covers_root {
@@ -656,20 +825,170 @@ pub fn resolve_scopes(
     }
 }
 
-fn is_git_internal(rel: &Path) -> bool {
-    rel.components().next() == Some(Component::Normal(std::ffi::OsStr::new(".git")))
+fn resolve_scope_candidate(
+    candidate: &Path,
+    display_label: &str,
+    work_tree: &Path,
+    canonical_wt: &Path,
+    scopes: &mut BTreeSet<PathBuf>,
+    covers_root: &mut bool,
+) -> Result<(), ConfigError> {
+    if let Ok(rel) = candidate
+        .strip_prefix(work_tree)
+        .or_else(|_| candidate.strip_prefix(canonical_wt))
+        && is_git_internal(rel)
+    {
+        return Err(ConfigError::InvalidScope {
+            raw: display_label.to_string(),
+            reason: "cannot scope to `.git`",
+        });
+    }
+
+    let canonical_target = match fs::canonicalize(candidate) {
+        Ok(p) => p,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Err(ConfigError::ScopeNotFound {
+                raw: display_label.to_string(),
+            });
+        }
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: candidate.to_path_buf(),
+                source,
+            });
+        }
+    };
+
+    let resolved_rel = canonical_target
+        .strip_prefix(canonical_wt)
+        .map(Path::to_path_buf)
+        .map_err(|_| ConfigError::ScopeOutsideRepo {
+            raw: display_label.to_string(),
+        })?;
+
+    if is_git_internal(&resolved_rel) {
+        return Err(ConfigError::InvalidScope {
+            raw: display_label.to_string(),
+            reason: "cannot scope to `.git`",
+        });
+    }
+
+    // Record every in-repo symlink (intermediate, final, chained, or inside a
+    // symlink target's parent path) traversed to reach `candidate`, so retargeting
+    // any symlink along the resolution invalidates the cache.
+    collect_in_repo_symlinks(candidate, display_label, work_tree, canonical_wt, scopes)?;
+
+    if resolved_rel.as_os_str().is_empty() {
+        *covers_root = true;
+        return Ok(());
+    }
+
+    scopes.insert(resolved_rel);
+    Ok(())
 }
 
-fn canonicalize_parent_for_scope(path: &Path) -> io::Result<PathBuf> {
-    let Some(file_name) = path.file_name() else {
-        return fs::canonicalize(path);
-    };
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => {
-            Ok(fs::canonicalize(parent)?.join(file_name))
-        }
-        _ => fs::canonicalize(path),
+enum WalkComp {
+    Root(OsString),
+    Parent,
+    Normal(OsString),
+}
+
+fn push_components_front(pending: &mut VecDeque<WalkComp>, path: &Path) {
+    let comps: Vec<WalkComp> = path
+        .components()
+        .filter_map(|c| match c {
+            Component::CurDir => None,
+            Component::RootDir | Component::Prefix(_) => {
+                Some(WalkComp::Root(c.as_os_str().to_os_string()))
+            }
+            Component::ParentDir => Some(WalkComp::Parent),
+            Component::Normal(p) => Some(WalkComp::Normal(p.to_os_string())),
+        })
+        .collect();
+    for comp in comps.into_iter().rev() {
+        pending.push_front(comp);
     }
+}
+
+fn collect_in_repo_symlinks(
+    candidate: &Path,
+    display_label: &str,
+    work_tree: &Path,
+    canonical_wt: &Path,
+    scopes: &mut BTreeSet<PathBuf>,
+) -> Result<(), ConfigError> {
+    let (mut cur, tail) = if let Ok(rel) = candidate.strip_prefix(work_tree) {
+        (canonical_wt.to_path_buf(), rel)
+    } else if let Ok(rel) = candidate.strip_prefix(canonical_wt) {
+        (canonical_wt.to_path_buf(), rel)
+    } else {
+        (PathBuf::new(), candidate)
+    };
+
+    let mut pending = VecDeque::new();
+    push_components_front(&mut pending, tail);
+    let mut hops = 0usize;
+
+    while let Some(comp) = pending.pop_front() {
+        match comp {
+            WalkComp::Root(root) => cur = PathBuf::from(root),
+            WalkComp::Parent => {
+                cur.pop();
+            }
+            WalkComp::Normal(part) => {
+                cur.push(&part);
+                if part == ".git"
+                    && cur
+                        .strip_prefix(canonical_wt)
+                        .is_ok_and(|rel| !rel.as_os_str().is_empty())
+                {
+                    return Err(ConfigError::InvalidScope {
+                        raw: display_label.to_string(),
+                        reason: "cannot scope to `.git`",
+                    });
+                }
+                let meta = fs::symlink_metadata(&cur).map_err(|source| ConfigError::Io {
+                    path: cur.clone(),
+                    source,
+                })?;
+                if meta.file_type().is_symlink() {
+                    hops += 1;
+                    if hops > MAX_SYMLINK_HOPS {
+                        return Err(ConfigError::InvalidScope {
+                            raw: display_label.to_string(),
+                            reason: "too many levels of symbolic links",
+                        });
+                    }
+                    if let Ok(link_rel) = cur.strip_prefix(canonical_wt)
+                        && !link_rel.as_os_str().is_empty()
+                    {
+                        scopes.insert(link_rel.to_path_buf());
+                    }
+                    let target = fs::read_link(&cur).map_err(|source| ConfigError::Io {
+                        path: cur.clone(),
+                        source,
+                    })?;
+                    if target.is_absolute() {
+                        cur = PathBuf::new();
+                    } else {
+                        cur.pop();
+                    }
+                    push_components_front(&mut pending, &target);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_git_internal(rel: &Path) -> bool {
+    rel.components()
+        .any(|c| c == Component::Normal(std::ffi::OsStr::new(".git")))
 }
 
 /// Result of hashing configured extra `files`.
@@ -967,6 +1286,11 @@ env = ["REDIS_URL", "DB_URL", "DB_URL", "DATASETS_**"]
 files = ["./.env", "sub/local.env", ".env"]
 ignore = ["./docs/", "**/*.md", "docs/"]
 max_age = "24h"
+
+[scopes]
+elixir = ["./lib/", "mix.exs", "lib/"]
+all = ["."]
+all_slash = ["./"]
 "#,
         )
         .unwrap();
@@ -987,9 +1311,22 @@ max_age = "24h"
             ]
         );
         assert_eq!(loaded.config.max_age, Some(Duration::from_secs(24 * 3_600)));
+        assert_eq!(
+            loaded.config.scopes.get("elixir"),
+            Some(&vec![PathBuf::from("lib"), PathBuf::from("mix.exs")])
+        );
+        assert_eq!(
+            loaded.config.scopes.get("all"),
+            Some(&vec![PathBuf::from(".")])
+        );
+        assert_eq!(
+            loaded.config.scopes.get("all_slash"),
+            Some(&vec![PathBuf::from(".")])
+        );
 
         // Personal local config in `<common_dir>/dejatest/config.toml` merges with repo config,
-        // including `!` ignore exceptions overriding repo-level ignore rules and literal `./!dir/`.
+        // including `!` ignore exceptions overriding repo-level ignore rules, literal `./!dir/`,
+        // and unioning `[scopes]`.
         let common_dir = tmp.0.join(".git");
         fs::create_dir_all(common_dir.join("dejatest")).unwrap();
         fs::write(
@@ -999,6 +1336,10 @@ env = ["API_KEY", "DB_URL"]
 files = [".env.local"]
 ignore = ["notes/", "./!literal/", "!./docs/fixtures/"]
 max_age = "30m"
+
+[scopes]
+elixir = ["mix.lock"]
+web = ["apps/web/"]
 "#,
         )
         .unwrap();
@@ -1031,6 +1372,18 @@ max_age = "30m"
             merged.config.max_age,
             Some(Duration::from_secs(30 * 60)),
             "shorter max_age must win on merge"
+        );
+        assert_eq!(
+            merged.config.scopes.get("elixir"),
+            Some(&vec![
+                PathBuf::from("lib"),
+                PathBuf::from("mix.exs"),
+                PathBuf::from("mix.lock"),
+            ])
+        );
+        assert_eq!(
+            merged.config.scopes.get("web"),
+            Some(&vec![PathBuf::from("apps/web")])
         );
 
         // Merged `files` count enforces the 256-entry cap across both config files.
@@ -1069,6 +1422,27 @@ max_age = "30m"
             ("negative max_age", r#"max_age = "-5m""#),
             ("non-ascii max_age", r#"max_age = "24ｈ""#),
             ("excessive max_age", r#"max_age = "4000d""#),
+            ("empty scope list", "[scopes]\nempty = []\n"),
+            ("at-prefixed scope name", "[scopes]\n\"@foo\" = [\"lib\"]\n"),
+            ("reserved env scope name", "[scopes]\nenv = [\"MYVAR\"]\n"),
+            (
+                "reserved files scope name",
+                "[scopes]\nfiles = [\".env\"]\n",
+            ),
+            (
+                "reserved ignore scope name",
+                "[scopes]\nignore = [\"docs/\"]\n",
+            ),
+            ("bad scope name", "[scopes]\n\"a/b\" = [\"lib\"]\n"),
+            ("escaping scope path", "[scopes]\nfoo = [\"../outside\"]\n"),
+            (
+                "git internal scope path",
+                "[scopes]\nfoo = [\".git/HEAD\"]\n",
+            ),
+            (
+                "nested git internal scope path",
+                "[scopes]\nfoo = [\"nested/.git/HEAD\"]\n",
+            ),
         ];
         for (label, content) in bad_configs {
             fs::write(tmp.0.join(CONFIG_FILE_NAME), content).unwrap();
@@ -1150,6 +1524,7 @@ max_age = "30m"
         };
 
         // Relative from subdir resolves against rel_cwd, deduplicates, and sorts.
+        let empty_named = BTreeMap::new();
         let resolved = resolve_scopes(
             &[
                 OsString::from("."),
@@ -1157,6 +1532,7 @@ max_age = "30m"
                 OsString::from("./"),
             ],
             &repo,
+            &empty_named,
         )
         .unwrap();
         assert_eq!(
@@ -1164,51 +1540,132 @@ max_age = "30m"
             vec![PathBuf::from("libs/shared"), PathBuf::from("services/auth")]
         );
 
+        // Named `@scope` always resolves relative to repo root even from a subdirectory,
+        // deduplicates repeated `@name` args, supports `.` (repo root), and composes with literals.
+        let mut named = BTreeMap::new();
+        named.insert(
+            "auth".to_string(),
+            vec![PathBuf::from("libs/shared"), PathBuf::from("base/input")],
+        );
+        named.insert("all".to_string(), vec![PathBuf::from(".")]);
+        let named_resolved = resolve_scopes(
+            &[
+                OsString::from("@auth"),
+                OsString::from("@auth"),
+                OsString::from("."),
+            ],
+            &repo,
+            &named,
+        )
+        .unwrap();
+        assert_eq!(
+            named_resolved,
+            vec![
+                PathBuf::from("base/input"),
+                PathBuf::from("libs/shared"),
+                PathBuf::from("services/auth"),
+            ]
+        );
+        assert_eq!(
+            resolve_scopes(&[OsString::from("@all")], &repo, &named).unwrap(),
+            Vec::<PathBuf>::new()
+        );
+        assert!(matches!(
+            resolve_scopes(&[OsString::from("@unknown")], &repo, &named),
+            Err(ConfigError::UnknownNamedScope { .. })
+        ));
+        assert!(matches!(
+            resolve_scopes(&[OsString::from("@")], &repo, &named),
+            Err(ConfigError::InvalidScope { .. })
+        ));
+
         // Resolving to repo root collapses to full repo, but still validates later args.
         assert_eq!(
-            resolve_scopes(&[OsString::from("../..")], &repo).unwrap(),
+            resolve_scopes(&[OsString::from("../..")], &repo, &empty_named).unwrap(),
             Vec::<PathBuf>::new()
         );
         assert!(matches!(
             resolve_scopes(
                 &[OsString::from("../.."), OsString::from("../../..")],
-                &repo
+                &repo,
+                &empty_named
             ),
             Err(ConfigError::ScopeOutsideRepo { .. })
         ));
 
-        // Escaping repo root, missing paths, and `.git` are rejected.
-        assert!(matches!(
-            resolve_scopes(&[OsString::from("../../..")], &repo),
-            Err(ConfigError::ScopeOutsideRepo { .. })
-        ));
-        assert!(matches!(
-            resolve_scopes(&[OsString::from("nonexistent")], &repo),
-            Err(ConfigError::ScopeNotFound { .. })
-        ));
-        assert!(matches!(
-            resolve_scopes(&[OsString::from("../../.git")], &repo),
-            Err(ConfigError::InvalidScope { .. })
-        ));
+        // Escaping repo root, missing paths, and `.git` (top-level or nested) are rejected.
+        fs::create_dir_all(tmp.0.join("nested/.git")).unwrap();
+        fs::write(tmp.0.join("nested/.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+        for (raw, check) in [
+            ("../../..", "outside"),
+            ("nonexistent", "missing"),
+            ("../../.git", "invalid"),
+            ("../../nested/.git/HEAD", "invalid"),
+        ] {
+            let err = resolve_scopes(&[OsString::from(raw)], &repo, &empty_named).unwrap_err();
+            match check {
+                "outside" => assert!(matches!(err, ConfigError::ScopeOutsideRepo { .. })),
+                "missing" => assert!(matches!(err, ConfigError::ScopeNotFound { .. })),
+                _ => assert!(matches!(err, ConfigError::InvalidScope { .. })),
+            }
+        }
+
+        assert_dotgit_worktree_scopes(&tmp.0);
 
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::symlink;
-            let root_repo = GitRepo {
-                rel_cwd: PathBuf::new(),
-                ..repo
-            };
-            symlink(tmp.0.join("base/dir"), tmp.0.join("link")).unwrap();
-            // `link/../input` resolves through symlink to `base/input`.
-            assert_eq!(
-                resolve_scopes(&[OsString::from("link/../input")], &root_repo).unwrap(),
-                vec![PathBuf::from("base/input")]
-            );
-            // Direct symlink scope includes both the resolved target and the link itself.
-            assert_eq!(
-                resolve_scopes(&[OsString::from("link")], &root_repo).unwrap(),
-                vec![PathBuf::from("base/dir"), PathBuf::from("link")]
-            );
-        }
+        assert_scope_symlink_rules(&tmp.0, repo);
+    }
+
+    fn assert_dotgit_worktree_scopes(root: &Path) {
+        let dotgit_wt = root.join(".git/wts/x");
+        fs::create_dir_all(dotgit_wt.join("pkg")).unwrap();
+        let dotgit_repo = GitRepo {
+            work_tree: dotgit_wt,
+            git_dir: root.join(".git/worktrees/x"),
+            common_dir: root.join(".git"),
+            index_path: root.join(".git/worktrees/x/index"),
+            rel_cwd: PathBuf::new(),
+        };
+        assert_eq!(
+            resolve_scopes(&[OsString::from("pkg")], &dotgit_repo, &BTreeMap::new()).unwrap(),
+            vec![PathBuf::from("pkg")]
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_scope_symlink_rules(root: &Path, repo: GitRepo) {
+        use std::os::unix::fs::symlink;
+        let empty_named = BTreeMap::new();
+        let root_repo = GitRepo {
+            rel_cwd: PathBuf::new(),
+            ..repo
+        };
+        symlink(root.join("base/dir"), root.join("link")).unwrap();
+        // `link/../input` resolves through symlink to `base/input` and records intermediate `link`.
+        assert_eq!(
+            resolve_scopes(&[OsString::from("link/../input")], &root_repo, &empty_named).unwrap(),
+            vec![PathBuf::from("base/input"), PathBuf::from("link")]
+        );
+        // Direct symlink scope includes both the resolved target and the link itself.
+        assert_eq!(
+            resolve_scopes(&[OsString::from("link")], &root_repo, &empty_named).unwrap(),
+            vec![PathBuf::from("base/dir"), PathBuf::from("link")]
+        );
+        // Nested symlink inside a symlink target (`active -> cur/sub`, `cur -> base`) records
+        // BOTH `active` and `cur` alongside the resolved file.
+        fs::create_dir_all(root.join("base/dir/sub")).unwrap();
+        fs::write(root.join("base/dir/sub/f"), "ok\n").unwrap();
+        symlink("base/dir", root.join("cur")).unwrap();
+        symlink("cur/sub", root.join("active")).unwrap();
+        let mut sym_named = BTreeMap::new();
+        sym_named.insert("sym".to_string(), vec![PathBuf::from("active/f")]);
+        assert_eq!(
+            resolve_scopes(&[OsString::from("@sym")], &root_repo, &sym_named).unwrap(),
+            vec![
+                PathBuf::from("active"),
+                PathBuf::from("base/dir/sub/f"),
+                PathBuf::from("cur"),
+            ]
+        );
     }
 }

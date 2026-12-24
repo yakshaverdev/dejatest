@@ -825,7 +825,8 @@ fn compute_run_snapshot(
 ) -> Result<RunSnapshot, String> {
     let loaded =
         RepoConfig::load_for_repo(&repo.work_tree, &repo.common_dir).map_err(|e| e.to_string())?;
-    let scopes = resolve_scopes(raw_scopes, repo).map_err(|e| e.to_string())?;
+    let scopes =
+        resolve_scopes(raw_scopes, repo, &loaded.config.scopes).map_err(|e| e.to_string())?;
     let tree = repo
         .tree_hash_filtered(&scopes, &loaded.config.ignore)
         .map_err(|e| e.to_string())?;

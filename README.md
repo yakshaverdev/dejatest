@@ -55,7 +55,7 @@ Flags and subcommands:
 ```sh
 dejatest --fresh -- pytest            # force a rerun and replace the cached result
 dejatest --verbose -- pytest          # explain misses and show key context (cwd, scope, env)
-dejatest --scope backend -- pytest    # hash only specific paths (repeatable; include shared config/lockfiles)
+dejatest --scope @backend -- pytest   # hash only paths in a named scope or literal path (repeatable)
 dejatest stats                        # hit rate, time saved, and per-command runtimes
 dejatest setup                        # print agent setup instructions
 ```
@@ -71,6 +71,9 @@ env = ["DB_URL", "DATASETS_*"]      # extra env vars or `*` globs in the cache k
 files = [".env"]                    # gitignored files to hash into the key
 ignore = ["docs/", "**/*.md"]       # repo-relative globs excluded (`!` exceptions always win, never un-ignore .gitignore)
 max_age = "24h"                     # optional expiry (s, m, h, d)
+
+[scopes] # keep `[scopes]` last; entries are literal repo-relative paths (not globs)
+backend = ["backend/", "shared/", "pyproject.toml", "uv.lock"]  # invoke via `--scope @backend`
 ```
 
 ## How it works
