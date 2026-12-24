@@ -7,6 +7,7 @@ use clap::{Parser, Subcommand};
     name = "dejatest",
     version,
     about = "Skip test runs that already happened on identical code.",
+    after_help = "Environment:\n  DEJATEST_FRESH=1    Force a real run and replace any stored result\n  DEJATEST_DISABLE=1  Bypass caching completely (takes precedence over --fresh)",
     args_conflicts_with_subcommands = true,
     subcommand_negates_reqs = true
 )]
@@ -27,30 +28,12 @@ pub struct Cli {
 pub enum Command {
     /// Show cache hit rate and time saved for this repository
     Stats,
-    /// Manage transparent PATH shims for supported test runners
-    Shim {
-        #[command(subcommand)]
-        action: ShimAction,
-    },
-}
-
-#[derive(Debug, Subcommand, PartialEq, Eq)]
-pub enum ShimAction {
-    /// Install PATH shims for supported test runners
-    Install,
-    /// Remove installed PATH shims
-    Uninstall,
-    /// Print the shim directory path
-    Path,
-    /// Show installed shims and PATH status
-    Status,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     Run { fresh: bool, command: Vec<OsString> },
     Stats,
-    Shim(ShimAction),
 }
 
 impl Cli {
@@ -58,7 +41,6 @@ impl Cli {
         if let Some(subcommand) = self.subcommand {
             return Ok(match subcommand {
                 Command::Stats => Action::Stats,
-                Command::Shim { action } => Action::Shim(action),
             });
         }
 
@@ -124,11 +106,6 @@ mod tests {
                 "stats subcommand",
                 &["dejatest", "stats"],
                 Ok(Action::Stats),
-            ),
-            (
-                "shim install subcommand",
-                &["dejatest", "shim", "install"],
-                Ok(Action::Shim(ShimAction::Install)),
             ),
             ("missing command fails", &["dejatest"], Err(())),
             ("empty separator fails", &["dejatest", "--"], Err(())),

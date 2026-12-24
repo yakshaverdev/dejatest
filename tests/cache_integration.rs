@@ -104,10 +104,19 @@ fn run_git(dir: &Path, args: &[&str]) {
 }
 
 fn spawn_dejatest(cwd: &Path, args: &[&str]) -> ChildGuard {
+    spawn_dejatest_with_env(cwd, args, &[])
+}
+
+fn spawn_dejatest_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> ChildGuard {
     let mut cmd = Command::new(dejatest_bin());
     apply_isolated_git_env(&mut cmd);
+    cmd.env_remove("DEJATEST_ACTIVE")
+        .env_remove("DEJATEST_FRESH")
+        .env_remove("DEJATEST_DISABLE");
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let child = cmd
-        .env_remove("DEJATEST_ACTIVE")
         .args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())
@@ -119,6 +128,10 @@ fn spawn_dejatest(cwd: &Path, args: &[&str]) -> ChildGuard {
 
 fn run_dejatest(cwd: &Path, args: &[&str]) -> Output {
     spawn_dejatest(cwd, args).wait_with_output()
+}
+
+fn run_dejatest_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
+    spawn_dejatest_with_env(cwd, args, extra_env).wait_with_output()
 }
 
 fn wait_for_file(path: &Path) {
@@ -294,6 +307,54 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     // `dejatest stats` outside a git repo exits non-zero cleanly.
     let stats_outside = run_dejatest(root, &["stats"]);
     assert_ne!(stats_outside.status.code(), Some(0));
+
+    // Env overrides: `DEJATEST_DISABLE=1` bypasses without overwriting (and wins
+    // over `DEJATEST_FRESH=1`); `DEJATEST_FRESH=1` reruns and replaces the entry.
+    let env_flag = root.join("env_fail");
+    let env_script = format!(
+        "echo x >> '{}'; if [ -f '{}' ]; then echo env-fail >&2; exit 9; else echo env-ok; fi",
+        counter.display(),
+        env_flag.display()
+    );
+    assert_eq!(
+        run_dejatest(repo, &["--", "sh", "-c", &env_script])
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(line_count(counter), 10);
+
+    fs::write(&env_flag, "1").unwrap();
+    let disabled = run_dejatest_with_env(
+        repo,
+        &["--", "sh", "-c", &env_script],
+        &[("DEJATEST_DISABLE", "1"), ("DEJATEST_FRESH", "1")],
+    );
+    assert_eq!(disabled.status.code(), Some(9));
+    assert_eq!(String::from_utf8_lossy(&disabled.stderr), "env-fail\n");
+    assert_eq!(line_count(counter), 11);
+
+    let still_cached = run_dejatest(repo, &["--", "sh", "-c", &env_script]);
+    assert_eq!(still_cached.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&still_cached.stdout), "env-ok\n");
+    assert!(String::from_utf8_lossy(&still_cached.stderr).contains("dejatest: cached"));
+    assert_eq!(line_count(counter), 11);
+
+    let env_fresh = run_dejatest_with_env(
+        repo,
+        &["--", "sh", "-c", &env_script],
+        &[("DEJATEST_FRESH", "1")],
+    );
+    assert_eq!(env_fresh.status.code(), Some(9));
+    assert_eq!(String::from_utf8_lossy(&env_fresh.stderr), "env-fail\n");
+    assert_eq!(line_count(counter), 12);
+
+    fs::remove_file(&env_flag).unwrap();
+    let replaced = run_dejatest(repo, &["--", "sh", "-c", &env_script]);
+    assert_eq!(replaced.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&replaced.stderr).contains("dejatest: cached"));
+    assert!(String::from_utf8_lossy(&replaced.stderr).contains("env-fail\n"));
+    assert_eq!(line_count(counter), 12);
 }
 
 #[test]

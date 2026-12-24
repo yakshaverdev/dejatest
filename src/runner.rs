@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-/// Environment variable set on child processes so nested invocations (or shims)
-/// know they are already executing inside `dejatest`.
+/// Environment variable set on child processes so nested invocations know
+/// they are already executing inside `dejatest`.
 pub const ACTIVE_ENV_VAR: &str = "DEJATEST_ACTIVE";
 
 /// Default maximum captured output size including framing overhead (16 MiB).
@@ -282,20 +282,8 @@ impl<O: Write, E: Write> OutputCoordinator<O, E> {
 /// Execute `command` in `cwd`, streaming stdout and stderr live to the current
 /// process's streams while recording ordered stream-tagged chunks.
 pub fn run_command(command: &[OsString], cwd: &Path) -> Result<RunResult, RunError> {
-    run_command_with_program(command, None, cwd)
-}
-
-/// Execute `command` in `cwd`, optionally overriding the executable path used
-/// to spawn (used by shims so `command[0]` stays logical while spawning the
-/// resolved real binary directly).
-pub fn run_command_with_program(
-    command: &[OsString],
-    exec_program: Option<&Path>,
-    cwd: &Path,
-) -> Result<RunResult, RunError> {
-    run_command_internal(
+    run_command_with_sinks(
         command,
-        exec_program,
         cwd,
         DEFAULT_MAX_CAPTURE_BYTES,
         io::stdout(),
@@ -315,33 +303,9 @@ where
     O: Write + Send,
     E: Write + Send,
 {
-    run_command_internal(
-        command,
-        None,
-        cwd,
-        max_capture_bytes,
-        stdout_sink,
-        stderr_sink,
-    )
-}
-
-fn run_command_internal<O, E>(
-    command: &[OsString],
-    exec_program: Option<&Path>,
-    cwd: &Path,
-    max_capture_bytes: usize,
-    stdout_sink: O,
-    stderr_sink: E,
-) -> Result<RunResult, RunError>
-where
-    O: Write + Send,
-    E: Write + Send,
-{
-    let Some((logical_program, args)) = command.split_first() else {
+    let Some((program, args)) = command.split_first() else {
         return Err(RunError::EmptyCommand);
     };
-    let spawn_program: &std::ffi::OsStr =
-        exec_program.map_or(logical_program.as_os_str(), Path::as_os_str);
 
     let received_signal = Arc::new(AtomicUsize::new(0));
     let leader_exited = Arc::new(AtomicBool::new(false));
@@ -366,12 +330,10 @@ where
     };
 
     let started = Instant::now();
-    let mut cmd = Command::new(spawn_program);
+    let mut cmd = Command::new(program);
     cmd.args(args)
         .current_dir(cwd)
         .env(ACTIVE_ENV_VAR, "1")
-        .env_remove("DEJATEST_SHIM_VISITED")
-        .env_remove("DEJATEST_SHIM_DEPTH")
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -383,7 +345,7 @@ where
     }
 
     let mut child = cmd.spawn().map_err(|source| RunError::Spawn {
-        program: logical_program.clone(),
+        program: program.clone(),
         source,
     })?;
 

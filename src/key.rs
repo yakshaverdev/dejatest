@@ -128,9 +128,7 @@ pub fn collect_default_env() -> Vec<(OsString, Option<OsString>)> {
         .collect()
 }
 
-/// Resolve `program` to a [`ProgramIdentity`] for cache keying, skipping any
-/// `PATH` entry that points to the current `dejatest` executable itself (when
-/// `program` is a bare command name other than `dejatest`).
+/// Resolve `program` to a [`ProgramIdentity`] for cache keying.
 ///
 /// Paths inside `work_tree` are stripped to relative paths so identical
 /// checkouts across different worktrees still share a cache key.
@@ -140,18 +138,7 @@ pub fn resolve_program_for_key(
     cwd: &Path,
     work_tree: &Path,
 ) -> Option<ProgramIdentity> {
-    let skip: Vec<PathBuf> = should_skip_self_exe(program)
-        .then(|| env::current_exe().ok())
-        .flatten()
-        .into_iter()
-        .collect();
-    resolve_program_with_path_skipping(
-        program,
-        cwd,
-        work_tree,
-        env::var_os("PATH").as_deref(),
-        &skip,
-    )
+    resolve_program_with_path(program, cwd, work_tree, env::var_os("PATH").as_deref())
 }
 
 #[must_use]
@@ -161,37 +148,15 @@ pub fn resolve_program_with_path(
     work_tree: &Path,
     path_env: Option<&OsStr>,
 ) -> Option<ProgramIdentity> {
-    resolve_program_with_path_skipping(program, cwd, work_tree, path_env, &[])
-}
-
-pub(crate) fn resolve_program_with_path_skipping(
-    program: &OsStr,
-    cwd: &Path,
-    work_tree: &Path,
-    path_env: Option<&OsStr>,
-    skip_paths: &[PathBuf],
-) -> Option<ProgramIdentity> {
-    let raw = resolve_executable_skipping(program, cwd, path_env, skip_paths)?;
-    Some(program_identity_for_path(&raw, work_tree))
-}
-
-#[must_use]
-pub fn program_identity_for_path(raw: &Path, work_tree: &Path) -> ProgramIdentity {
+    let raw = resolve_executable(program, cwd, path_env)?;
     let canonical_wt = std::fs::canonicalize(work_tree).unwrap_or_else(|_| work_tree.to_path_buf());
-    let invocation = normalize_against_worktree(canonicalize_parent(raw), &canonical_wt);
-    let canonical = normalize_against_worktree(
-        std::fs::canonicalize(raw).unwrap_or_else(|_| raw.to_path_buf()),
-        &canonical_wt,
-    );
-    ProgramIdentity {
+    let invocation = normalize_against_worktree(canonicalize_parent(&raw), &canonical_wt);
+    let canonical =
+        normalize_against_worktree(std::fs::canonicalize(&raw).unwrap_or(raw), &canonical_wt);
+    Some(ProgramIdentity {
         invocation,
         canonical,
-    }
-}
-
-fn should_skip_self_exe(program: &OsStr) -> bool {
-    let p = Path::new(program);
-    p.components().count() == 1 && p != Path::new("dejatest") && p != Path::new("dejatest.exe")
+    })
 }
 
 fn canonicalize_parent(path: &Path) -> PathBuf {
@@ -212,12 +177,7 @@ fn normalize_against_worktree(path: PathBuf, canonical_wt: &Path) -> PathBuf {
     }
 }
 
-pub(crate) fn resolve_executable_skipping(
-    program: &OsStr,
-    cwd: &Path,
-    path_env: Option<&OsStr>,
-    skip_paths: &[PathBuf],
-) -> Option<PathBuf> {
+fn resolve_executable(program: &OsStr, cwd: &Path, path_env: Option<&OsStr>) -> Option<PathBuf> {
     let prog_path = Path::new(program);
     if prog_path.components().count() > 1 {
         let candidate = cwd.join(prog_path);
@@ -227,34 +187,11 @@ pub(crate) fn resolve_executable_skipping(
     let path_env = path_env?;
     for dir in env::split_paths(path_env) {
         let candidate = cwd.join(dir).join(prog_path);
-        if !is_executable_file(&candidate) {
-            continue;
+        if is_executable_file(&candidate) {
+            return Some(candidate);
         }
-        if skip_paths.iter().any(|skip| same_file(&candidate, skip)) {
-            continue;
-        }
-        return Some(candidate);
     }
     None
-}
-
-/// Compare two paths by file identity (dev+ino on Unix, canonical path fallback)
-/// so symlinks, hardlinks, and relative spellings of the same binary all match.
-pub(crate) fn same_file(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if let (Ok(ma), Ok(mb)) = (std::fs::metadata(a), std::fs::metadata(b)) {
-            return ma.dev() == mb.dev() && ma.ino() == mb.ino();
-        }
-    }
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(ca), Ok(cb)) => ca == cb,
-        _ => false,
-    }
 }
 
 #[cfg(unix)]

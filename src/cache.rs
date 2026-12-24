@@ -13,11 +13,11 @@ use sha2::{Digest, Sha256};
 
 use crate::git::{GitRepo, TreeHash};
 use crate::key::{
-    CacheKey, CacheKeyInput, ProgramIdentity, collect_default_env, program_identity_for_path,
-    resolve_program_for_key,
+    CacheKey, CacheKeyInput, ProgramIdentity, collect_default_env, resolve_program_for_key,
 };
 use crate::runner::{
-    ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError, run_command_with_program,
+    ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError, run_command,
+    run_command_with_sinks,
 };
 use crate::stats::{EventLog, RunEvent};
 
@@ -452,50 +452,38 @@ impl CacheStore {
     }
 }
 
-/// Environment variable that forces a fresh run (useful with transparent shims).
+/// Environment variable that forces a fresh run and replaces the cached entry.
 pub const FRESH_ENV_VAR: &str = "DEJATEST_FRESH";
 
-/// Options controlling how [`execute_cached`] runs and formats cache notices.
+/// Environment variable that bypasses caching completely for a single invocation.
+pub const DISABLE_ENV_VAR: &str = "DEJATEST_DISABLE";
+
+/// Options controlling how [`execute_cached`] runs.
 #[derive(Debug, Clone, Default)]
-pub struct RunOptions<'a> {
+pub struct RunOptions {
     pub fresh: bool,
-    pub shimmed: bool,
-    pub exec_program: Option<&'a Path>,
-    /// Pre-discovered repository (avoids a duplicate `git rev-parse` when the
-    /// caller already checked whether `cwd` is inside a supported repo).
-    pub repo: Option<&'a GitRepo>,
 }
 
 /// Execute `command` in `cwd` using the repository's shared worktree cache.
 ///
-/// Falls back to running `command` directly uncached when already nested inside
-/// a `dejatest` run (`DEJATEST_ACTIVE` set), outside a supported git repo, or
-/// when the cache directory is not writable.
+/// Falls back to running `command` directly uncached when disabled via
+/// `DEJATEST_DISABLE`, nested inside a `dejatest` run (`DEJATEST_ACTIVE`),
+/// outside a supported git repo, or when the cache directory is not writable.
 pub fn execute_cached(
     command: &[OsString],
     cwd: &Path,
-    options: &RunOptions<'_>,
+    options: &RunOptions,
 ) -> Result<CachedRunReport, CacheError> {
-    let fresh = options.fresh || env_flag_enabled(FRESH_ENV_VAR);
-    let exec_prog = options.exec_program;
-
-    if env::var_os(ACTIVE_ENV_VAR).is_some() {
-        return run_uncached(command, exec_prog, cwd, None);
+    if env_flag_enabled(DISABLE_ENV_VAR) || env::var_os(ACTIVE_ENV_VAR).is_some() {
+        return run_uncached(command, cwd, None);
     }
 
-    let discovered_repo;
-    let repo = if let Some(pre) = options.repo {
-        pre
-    } else {
-        match GitRepo::discover(cwd) {
-            Ok(r) => {
-                discovered_repo = r;
-                &discovered_repo
-            }
-            Err(err) => {
-                let reason = (!options.shimmed).then(|| err.to_string());
-                return run_uncached(command, exec_prog, cwd, reason.as_deref());
-            }
+    let fresh = options.fresh || env_flag_enabled(FRESH_ENV_VAR);
+    let repo = match GitRepo::discover(cwd) {
+        Ok(r) => r,
+        Err(err) => {
+            let reason = err.to_string();
+            return run_uncached(command, cwd, Some(&reason));
         }
     };
 
@@ -505,13 +493,9 @@ pub fn execute_cached(
 
     let compute_state = || -> Result<(TreeHash, CacheKey), String> {
         let tree = repo.tree_hash().map_err(|e| e.to_string())?;
-        let resolved_program: Option<ProgramIdentity> = exec_prog
-            .map(|p| program_identity_for_path(p, &repo.work_tree))
-            .or_else(|| {
-                command
-                    .first()
-                    .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree))
-            });
+        let resolved_program: Option<ProgramIdentity> = command
+            .first()
+            .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree));
         let key = CacheKey::compute(CacheKeyInput {
             tree_hash: &tree,
             rel_cwd: &repo.rel_cwd,
@@ -524,24 +508,17 @@ pub fn execute_cached(
 
     let (mut lock, tree_before, key) = match prepare_locked_run(&store, fresh, &compute_state) {
         LockStep::Hit(entry) => {
-            return replay_and_log(&event_log, command, &entry, options.shimmed);
+            return replay_and_log(&event_log, command, &entry);
         }
         LockStep::Uncached(reason) => {
-            return run_uncached_logged(
-                &event_log,
-                command,
-                exec_prog,
-                cwd,
-                options.shimmed,
-                reason.as_deref(),
-            );
+            return run_uncached_logged(&event_log, command, cwd, reason.as_deref());
         }
         LockStep::Run { lock, tree, key } => (lock, tree, key),
     };
 
-    let res = run_command_with_program(command, exec_prog, cwd)?;
+    let res = run_command(command, cwd)?;
     let outcome = finalize_run_storage(
-        repo,
+        &repo,
         &store,
         &key,
         &tree_before,
@@ -594,7 +571,7 @@ pub fn exit_code_from_i32(code: i32) -> ExitCode {
 pub fn execute_cached_to_exit_code(
     command: &[OsString],
     cwd: &Path,
-    options: &RunOptions<'_>,
+    options: &RunOptions,
 ) -> ExitCode {
     match execute_cached(command, cwd, options) {
         Ok(report) => exit_code_from_i32(report.exit_code),
@@ -685,12 +662,10 @@ pub fn env_flag_enabled(name: &str) -> bool {
 fn run_uncached_logged(
     log: &EventLog,
     command: &[OsString],
-    exec_prog: Option<&Path>,
     cwd: &Path,
-    shimmed: bool,
     reason: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
-    let report = run_uncached(command, exec_prog, cwd, reason.filter(|_| !shimmed))?;
+    let report = run_uncached(command, cwd, reason)?;
     record_event(log, command, &report);
     Ok(report)
 }
@@ -699,9 +674,8 @@ fn replay_and_log(
     log: &EventLog,
     command: &[OsString],
     entry: &CacheEntry,
-    shimmed: bool,
 ) -> Result<CachedRunReport, CacheError> {
-    let report = replay_hit(entry, shimmed)?;
+    let report = replay_hit(entry)?;
     record_event(log, command, &report);
     Ok(report)
 }
@@ -800,14 +774,13 @@ fn finalize_run_storage(
 
 fn run_uncached(
     command: &[OsString],
-    exec_prog: Option<&Path>,
     cwd: &Path,
     reason: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
     if let Some(reason) = reason {
         let _ = writeln!(io::stderr(), "dejatest: running uncached ({reason})");
     }
-    let res = run_command_with_program(command, exec_prog, cwd)?;
+    let res = run_command_with_sinks(command, cwd, 0, io::stdout(), io::stderr())?;
     Ok(CachedRunReport {
         exit_code: res.exit_code,
         outcome: RunOutcome::Uncached,
@@ -816,8 +789,8 @@ fn run_uncached(
     })
 }
 
-fn replay_hit(entry: &CacheEntry, shimmed: bool) -> Result<CachedRunReport, CacheError> {
-    let header = format_cache_header(&entry.meta, unix_now_secs(), shimmed);
+fn replay_hit(entry: &CacheEntry) -> Result<CachedRunReport, CacheError> {
+    let header = format_cache_header(&entry.meta, unix_now_secs());
     let mut stderr = io::stderr();
     let _ = writeln!(stderr, "{header}");
     let _ = stderr.flush();
@@ -838,17 +811,12 @@ fn replay_hit(entry: &CacheEntry, shimmed: bool) -> Result<CachedRunReport, Cach
 }
 
 #[must_use]
-pub fn format_cache_header(meta: &EntryMeta, now_unix_secs: u64, shimmed: bool) -> String {
+pub fn format_cache_header(meta: &EntryMeta, now_unix_secs: u64) -> String {
     let short_tree: String = meta.tree_hash.chars().take(7).collect();
     let age = format_age(now_unix_secs.saturating_sub(meta.created_unix_secs));
     let dur = format_duration(Duration::from_millis(meta.duration_ms));
     if meta.exit_code == 0 {
         format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0)")
-    } else if shimmed {
-        format!(
-            "dejatest: cached (tree {short_tree}, {age}, {dur}, exit {}; rerun with DEJATEST_FRESH=1)",
-            meta.exit_code
-        )
     } else {
         format!(
             "dejatest: cached (tree {short_tree}, {age}, {dur}, exit {}; rerun with --fresh)",
@@ -979,7 +947,7 @@ mod tests {
         assert!(CacheEntry::decode(b"BAD!").is_err());
 
         assert_eq!(
-            format_cache_header(&entry.meta, 1_240, false),
+            format_cache_header(&entry.meta, 1_240),
             "dejatest: cached (tree 3fa2c91, 4m ago, 41s, exit 0)"
         );
         let fail_meta = EntryMeta {
@@ -988,12 +956,8 @@ mod tests {
             ..entry.meta.clone()
         };
         assert_eq!(
-            format_cache_header(&fail_meta, 1_002, false),
+            format_cache_header(&fail_meta, 1_002),
             "dejatest: cached (tree 3fa2c91, just now, 1.4s, exit 1; rerun with --fresh)"
-        );
-        assert_eq!(
-            format_cache_header(&fail_meta, 1_002, true),
-            "dejatest: cached (tree 3fa2c91, just now, 1.4s, exit 1; rerun with DEJATEST_FRESH=1)"
         );
 
         // LRU pruning keeps recently loaded entry and respects max_bytes.

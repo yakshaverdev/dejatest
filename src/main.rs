@@ -1,5 +1,4 @@
 use std::env;
-use std::ffi::OsString;
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -7,17 +6,10 @@ use clap::Parser;
 use dejatest::cache::{RunOptions, execute_cached_to_exit_code};
 use dejatest::cli::{Action, Cli};
 use dejatest::git::GitRepo;
-use dejatest::shim;
 use dejatest::stats::{EventLog, StatsSummary};
 
 fn main() -> ExitCode {
-    let raw_args: Vec<OsString> = env::args_os().collect();
-    let argv0 = raw_args.first().map(OsString::as_os_str);
-    if let Some(tool) = shim::detect_shimmed_tool(argv0) {
-        return shim::dispatch(&tool, argv0, &raw_args[1..]);
-    }
-
-    let cli = Cli::parse_from(raw_args);
+    let cli = Cli::parse();
     let action = match cli.into_action() {
         Ok(action) => action,
         Err(err) => {
@@ -39,16 +31,10 @@ fn main() -> ExitCode {
 
     match action {
         Action::Run { fresh, command } => {
-            let options = RunOptions {
-                fresh,
-                shimmed: false,
-                exec_program: None,
-                repo: None,
-            };
+            let options = RunOptions { fresh };
             execute_cached_to_exit_code(&command, &cwd, &options)
         }
         Action::Stats => run_stats(&cwd),
-        Action::Shim(action) => shim::handle_action(&action),
     }
 }
 
