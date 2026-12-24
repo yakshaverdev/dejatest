@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fmt;
 use std::fs::{self, File};
@@ -6,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::config::IgnoreRule;
 
 static TEMP_INDEX_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -322,11 +325,11 @@ impl GitRepo {
     }
 
     /// Hash the working tree, optionally restricting to `scopes` (worktree-relative
-    /// literal paths) and excluding `ignores` (worktree-relative git glob pathspecs).
+    /// literal paths) and excluding `ignores` (worktree-relative git glob rules).
     pub fn tree_hash_filtered(
         &self,
         scopes: &[PathBuf],
-        ignores: &[String],
+        ignores: &[IgnoreRule],
     ) -> Result<TreeHash, GitError> {
         let temp_dir = create_unique_temp_dir(&self.git_dir)?;
         let _guard = TempIndexDirGuard {
@@ -380,12 +383,41 @@ impl GitRepo {
             self.remove_matching_from_index(&temp_index, &pathspecs)?;
         }
 
-        if !ignores.is_empty() {
-            let pathspecs: Vec<OsString> = ignores
-                .iter()
-                .map(|ig| OsString::from(format!(":(top,glob){ig}")))
-                .collect();
-            self.remove_matching_from_index(&temp_index, &pathspecs)?;
+        let has_active_ignore = ignores.iter().any(|r| !r.negated);
+        if has_active_ignore {
+            let mut positives: Vec<OsString> = Vec::new();
+            let mut negatives: Vec<OsString> = Vec::new();
+            for ig in ignores {
+                if ig.negated {
+                    // For negated directory rules like `!docs/sub/` (normalized to `docs/sub/**`),
+                    // also match `docs/sub` directly so submodules and symlinks at that path are
+                    // re-included too.
+                    if let Some(prefix) = ig.pattern.strip_suffix("/**")
+                        && !prefix.is_empty()
+                    {
+                        negatives.push(OsString::from(format!(":(top,glob){prefix}")));
+                    }
+                    negatives.push(OsString::from(format!(":(top,glob){}", ig.pattern)));
+                } else {
+                    positives.push(OsString::from(format!(":(top,glob){}", ig.pattern)));
+                }
+            }
+            // Resolve positive ignores and `!` exceptions in separate `ls-files` calls
+            // so git's common-prefix optimization never misapplies wildcard exceptions
+            // like `ignore = ["docs/", "!**/keep.md"]`.
+            let mut to_remove = self.ls_matching_in_index(&temp_index, &positives)?;
+            if !to_remove.is_empty() && !negatives.is_empty() {
+                let kept: HashSet<Vec<u8>> = self
+                    .ls_matching_in_index(&temp_index, &negatives)?
+                    .into_iter()
+                    .collect();
+                if !kept.is_empty() {
+                    to_remove.retain(|p| !kept.contains(p));
+                }
+            }
+            if !to_remove.is_empty() {
+                self.remove_paths_from_index(&temp_index, &to_remove)?;
+            }
         }
 
         let tree_out = self
@@ -417,7 +449,7 @@ impl GitRepo {
             detail: format!("invalid tree hash `{raw_hash}`"),
         })?;
 
-        if (!scopes.is_empty() || !ignores.is_empty()) && hash.is_empty_tree() {
+        if (!scopes.is_empty() || has_active_ignore) && hash.is_empty_tree() {
             return Err(GitError::EmptyFilteredTree);
         }
 
@@ -517,6 +549,18 @@ impl GitRepo {
         temp_index: &Path,
         pathspecs: &[OsString],
     ) -> Result<(), GitError> {
+        let paths = self.ls_matching_in_index(temp_index, pathspecs)?;
+        if paths.is_empty() {
+            return Ok(());
+        }
+        self.remove_paths_from_index(temp_index, &paths)
+    }
+
+    fn ls_matching_in_index(
+        &self,
+        temp_index: &Path,
+        pathspecs: &[OsString],
+    ) -> Result<Vec<Vec<u8>>, GitError> {
         let mut ls_cmd = self.git_with_temp_index(temp_index);
         ls_cmd.args(["ls-files", "-z", "--"]).args(pathspecs);
         let ls_out = ls_cmd.output().map_err(|source| GitError::Spawn {
@@ -529,10 +573,19 @@ impl GitRepo {
                 stderr: String::from_utf8_lossy(&ls_out.stderr).into_owned(),
             });
         }
-        if ls_out.stdout.is_empty() {
-            return Ok(());
-        }
+        Ok(ls_out
+            .stdout
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .map(<[u8]>::to_vec)
+            .collect())
+    }
 
+    fn remove_paths_from_index(
+        &self,
+        temp_index: &Path,
+        paths: &[Vec<u8>],
+    ) -> Result<(), GitError> {
         let mut child = self
             .git_with_temp_index(temp_index)
             .args(["update-index", "--force-remove", "-z", "--stdin"])
@@ -549,12 +602,7 @@ impl GitRepo {
         // index array in O(N) instead of O(N^2) memmoves on large monorepos.
         let mut stdin = child.stdin.take().expect("stdin was piped");
         let mut write_res = Ok(());
-        for path in ls_out
-            .stdout
-            .split(|&b| b == 0)
-            .filter(|p| !p.is_empty())
-            .rev()
-        {
+        for path in paths.iter().rev() {
             if let Err(err) = stdin.write_all(path).and_then(|()| stdin.write_all(b"\0")) {
                 write_res = Err(err);
                 break;
@@ -1025,6 +1073,7 @@ mod tests {
         fs::create_dir_all(repo_dir.join("src/sub")).unwrap();
         fs::write(repo_dir.join("README.md"), "r1\n").unwrap();
         fs::write(repo_dir.join("docs/guide.txt"), "d1\n").unwrap();
+        fs::write(repo_dir.join("docs/keep.md"), "k1\n").unwrap();
         fs::write(repo_dir.join("apps/[id]/page.ts"), "p1\n").unwrap();
         fs::write(repo_dir.join("backend/app.py"), "b1\n").unwrap();
         fs::write(repo_dir.join("backend/notes.md"), "m1\n").unwrap();
@@ -1034,10 +1083,11 @@ mod tests {
         fs::write(repo_dir.join("debug.log"), "ignored\n").unwrap();
 
         let ignores = vec![
-            "docs/**".to_string(),
-            "**/*.md".to_string(),
-            "src/*".to_string(),
-            "debug.log".to_string(),
+            IgnoreRule::exclude("docs/**"),
+            IgnoreRule::include("docs/keep.md"),
+            IgnoreRule::exclude("**/*.md"),
+            IgnoreRule::exclude("src/*"),
+            IgnoreRule::exclude("debug.log"),
         ];
         let h_ignored_1 = repo.tree_hash_filtered(&[], &ignores).unwrap();
         fs::write(repo_dir.join("docs/guide.txt"), "d2\n").unwrap();
@@ -1050,11 +1100,72 @@ mod tests {
             "ignored paths must not affect filtered hash"
         );
 
+        // `!docs/keep.md` re-includes `docs/keep.md` despite `docs/**` and `**/*.md`.
+        fs::write(repo_dir.join("docs/keep.md"), "k2\n").unwrap();
+        let h_kept = repo.tree_hash_filtered(&[], &ignores).unwrap();
+        assert_ne!(
+            h_kept, h_ignored_1,
+            "negated ignore exception must still invalidate hash"
+        );
+
+        // Single-prefix positive `docs/**` + wildcard exception `!**/keep.md` must still
+        // re-include `docs/keep.md` (guards against git ls-files common-prefix exclude bug).
+        let single_prefix_ignores = vec![
+            IgnoreRule::exclude("docs/**"),
+            IgnoreRule::include("**/keep.md"),
+        ];
+        let h_sp1 = repo
+            .tree_hash_filtered(&[], &single_prefix_ignores)
+            .unwrap();
+        fs::write(repo_dir.join("docs/keep.md"), "k3\n").unwrap();
+        assert_ne!(
+            repo.tree_hash_filtered(&[], &single_prefix_ignores)
+                .unwrap(),
+            h_sp1,
+            "wildcard exception under single-prefix positive must invalidate"
+        );
+
+        // `!docs/lnk/**` (from `!docs/lnk/`) re-includes a symlink at `docs/lnk`.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink("../src", repo_dir.join("docs/lnk")).unwrap();
+            let lnk_ignores = vec![
+                IgnoreRule::exclude("docs/**"),
+                IgnoreRule::include("docs/lnk/**"),
+            ];
+            let h_lnk1 = repo.tree_hash_filtered(&[], &lnk_ignores).unwrap();
+            let _ = fs::remove_file(repo_dir.join("docs/lnk"));
+            symlink("../backend", repo_dir.join("docs/lnk")).unwrap();
+            assert_ne!(
+                repo.tree_hash_filtered(&[], &lnk_ignores).unwrap(),
+                h_lnk1,
+                "negated dir exception must re-include symlink at that path"
+            );
+            let _ = fs::remove_file(repo_dir.join("docs/lnk"));
+        }
+
+        // Literal `!dir/**` (non-negated) excludes files inside a directory named `!dir`.
+        fs::create_dir_all(repo_dir.join("!dir")).unwrap();
+        fs::write(repo_dir.join("!dir/note.txt"), "n1\n").unwrap();
+        let literal_bang = vec![IgnoreRule::exclude("!dir/**")];
+        let h_bang1 = repo.tree_hash_filtered(&[], &literal_bang).unwrap();
+        fs::write(repo_dir.join("!dir/note.txt"), "n2\n").unwrap();
+        assert_eq!(
+            repo.tree_hash_filtered(&[], &literal_bang).unwrap(),
+            h_bang1,
+            "literal !dir ignore must exclude files inside !dir"
+        );
+        let _ = fs::remove_dir_all(repo_dir.join("!dir"));
+
+        // Re-anchor `h_kept` after docs/keep.md edit above.
+        let h_kept = repo.tree_hash_filtered(&[], &ignores).unwrap();
+
         // `src/*` must NOT omit untracked `src/sub/a.txt` (both normal & assume-unchanged index).
         fs::write(repo_dir.join("src/sub/a.txt"), "deep2\n").unwrap();
         let h_deep = repo.tree_hash_filtered(&[], &ignores).unwrap();
         assert_ne!(
-            h_deep, h_ignored_1,
+            h_deep, h_kept,
             "untracked nested file under src/* must still invalidate"
         );
         run_git(repo_dir, &["update-index", "--assume-unchanged", "app.txt"]);
@@ -1112,7 +1223,7 @@ mod tests {
 
         // Filters excluding everything must fail closed with EmptyFilteredTree.
         assert!(matches!(
-            repo.tree_hash_filtered(&[], &["**".to_string()]),
+            repo.tree_hash_filtered(&[], &[IgnoreRule::exclude("**")]),
             Err(GitError::EmptyFilteredTree)
         ));
 

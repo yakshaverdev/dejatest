@@ -3,12 +3,14 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
+use crate::config::IgnoreRule;
 use crate::git::TreeHash;
 
-const KEY_VERSION: &[u8] = b"dejatest-key-v4";
+const KEY_VERSION: &[u8] = b"dejatest-key-v5";
 
 pub(crate) const INTERNAL_CONTROL_ENV_VARS: &[&str] = &[
     "DEJATEST_ACTIVE",
@@ -65,10 +67,17 @@ impl fmt::Display for CacheKey {
 /// `invocation` preserves the symlink's own directory/name (needed for Python
 /// virtualenvs and mise shims), while `canonical` captures the resolved target
 /// so symlinked version upgrades (e.g. Homebrew) still invalidate the key.
+/// For executables outside the git worktree, `external_stat` records
+/// `(byte_len, mtime_nanos_since_epoch)` of the resolved target so in-place
+/// binary updates (`apt upgrade`, `brew upgrade`) invalidate cached runs
+/// without breaking cross-worktree sharing for in-repo scripts. Note that
+/// version-manager proxy binaries (such as `rustup` or `mise`) only reflect
+/// changes to the proxy binary itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramIdentity {
     pub invocation: PathBuf,
     pub canonical: PathBuf,
+    pub external_stat: Option<(u64, i128)>,
 }
 
 #[derive(Debug, Clone)]
@@ -80,7 +89,7 @@ pub struct CacheKeyInput<'a> {
     pub env: Vec<(OsString, Option<OsString>)>,
     pub env_patterns: &'a [String],
     pub scopes: &'a [PathBuf],
-    pub ignores: &'a [String],
+    pub ignores: &'a [IgnoreRule],
     pub extra_files_hash: Option<&'a str>,
     pub program_content_hash: Option<&'a str>,
 }
@@ -107,6 +116,14 @@ impl CacheKey {
                 hasher.update([1u8]);
                 update_bytes(&mut hasher, prog.invocation.as_os_str().as_encoded_bytes());
                 update_bytes(&mut hasher, prog.canonical.as_os_str().as_encoded_bytes());
+                match prog.external_stat {
+                    Some((size, mtime_nanos)) => {
+                        hasher.update([1u8]);
+                        hasher.update(size.to_le_bytes());
+                        hasher.update(mtime_nanos.to_le_bytes());
+                    }
+                    None => hasher.update([0u8]),
+                }
             }
             None => hasher.update([0u8]),
         }
@@ -135,7 +152,8 @@ impl CacheKey {
 
         update_len(&mut hasher, input.ignores.len());
         for ig in input.ignores {
-            update_bytes(&mut hasher, ig.as_bytes());
+            hasher.update([u8::from(ig.negated)]);
+            update_bytes(&mut hasher, ig.pattern.as_bytes());
         }
 
         match input.extra_files_hash {
@@ -293,12 +311,27 @@ pub fn resolve_program_with_path(
     let raw = resolve_executable(program, cwd, path_env)?;
     let canonical_wt = std::fs::canonicalize(work_tree).unwrap_or_else(|_| work_tree.to_path_buf());
     let invocation = normalize_against_worktree(canonicalize_parent(&raw), &canonical_wt);
-    let canonical =
-        normalize_against_worktree(std::fs::canonicalize(&raw).unwrap_or(raw), &canonical_wt);
+    let canonical_abs = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
+    let canonical = normalize_against_worktree(canonical_abs.clone(), &canonical_wt);
+    let external_stat = if canonical.is_absolute() {
+        std::fs::metadata(&canonical_abs)
+            .ok()
+            .and_then(|meta| Some((meta.len(), system_time_nanos(meta.modified().ok()?))))
+    } else {
+        None
+    };
     Some(ProgramIdentity {
         invocation,
         canonical,
+        external_stat,
     })
+}
+
+fn system_time_nanos(t: SystemTime) -> i128 {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => i128::try_from(d.as_nanos()).unwrap_or(i128::MAX),
+        Err(e) => -i128::try_from(e.duration().as_nanos()).unwrap_or(i128::MAX),
+    }
 }
 
 fn canonicalize_parent(path: &Path) -> PathBuf {
@@ -411,6 +444,7 @@ mod tests {
         let prog = ProgramIdentity {
             invocation: PathBuf::from("/usr/bin/mix"),
             canonical: PathBuf::from("/usr/bin/mix"),
+            external_stat: Some((1024, 1_700_000_000_000_000_000)),
         };
 
         let base = make_key(&t_a, "", &cmd, Some(&prog), env.clone());
@@ -428,10 +462,22 @@ mod tests {
         let other_venv = ProgramIdentity {
             invocation: PathBuf::from("/venv2/bin/mix"),
             canonical: PathBuf::from("/usr/bin/mix"),
+            external_stat: prog.external_stat,
         };
         let upgraded = ProgramIdentity {
             invocation: PathBuf::from("/usr/bin/mix"),
             canonical: PathBuf::from("/opt/elixir-1.18/bin/mix"),
+            external_stat: prog.external_stat,
+        };
+        let in_place_size_upgrade = ProgramIdentity {
+            invocation: PathBuf::from("/usr/bin/mix"),
+            canonical: PathBuf::from("/usr/bin/mix"),
+            external_stat: Some((2048, 1_700_000_000_000_000_000)),
+        };
+        let in_place_mtime_upgrade = ProgramIdentity {
+            invocation: PathBuf::from("/usr/bin/mix"),
+            canonical: PathBuf::from("/usr/bin/mix"),
+            external_stat: Some((1024, 1_700_000_000_000_000_001)),
         };
         let empty_ci = env_pairs(&[("MIX_ENV", Some("test")), ("CI", Some(""))]);
 
@@ -448,6 +494,14 @@ mod tests {
             (
                 "canonical target",
                 make_key(&t_a, "", &cmd, Some(&upgraded), env.clone()),
+            ),
+            (
+                "external binary size",
+                make_key(&t_a, "", &cmd, Some(&in_place_size_upgrade), env.clone()),
+            ),
+            (
+                "external binary mtime ns",
+                make_key(&t_a, "", &cmd, Some(&in_place_mtime_upgrade), env.clone()),
             ),
             (
                 "unset vs empty env",
@@ -499,7 +553,7 @@ mod tests {
     ) {
         let env_patterns = ["DATASETS_*".to_string()];
         let scopes = [PathBuf::from("backend")];
-        let ignores = ["docs/".to_string()];
+        let ignores = [IgnoreRule::exclude("docs/**")];
         let mk = || CacheKeyInput {
             tree_hash,
             rel_cwd: Path::new(""),
@@ -618,13 +672,16 @@ mod tests {
         symlink(&real_bin, v1_bin.join("python")).unwrap();
         symlink(&real_bin, v2_bin.join("python")).unwrap();
 
-        // In-worktree relative PATH entry resolves against `cwd` and strips worktree prefix.
+        // In-worktree relative PATH entry resolves against `cwd`, strips worktree prefix,
+        // and leaves `external_stat` as None so worktrees with different mtimes share keys.
         let wt_id = resolve_program_with_path(OsStr::new("run"), &wt, &wt, Some(OsStr::new("bin")))
             .unwrap();
         assert_eq!(wt_id.invocation, Path::new("bin/run"));
         assert_eq!(wt_id.canonical, Path::new("bin/run"));
+        assert_eq!(wt_id.external_stat, None);
 
-        // Two virtualenvs symlinking the same binary keep distinct identities.
+        // Two virtualenvs symlinking the same binary keep distinct identities,
+        // while both record `external_stat` for the external target.
         let id1 =
             resolve_program_with_path(OsStr::new("python"), &wt, &wt, Some(v1_bin.as_os_str()))
                 .unwrap();
@@ -639,10 +696,19 @@ mod tests {
             id1.canonical, id2.canonical,
             "canonical target matches shared binary"
         );
+        assert!(id1.external_stat.is_some());
+        assert_eq!(id1.external_stat, id2.external_stat);
         assert_ne!(
             id1, id2,
             "full ProgramIdentity must distinguish virtualenvs"
         );
+
+        // In-place replacement of the external binary changes `external_stat`.
+        fs::write(&real_bin, "#!/bin/sh\necho upgraded\n").unwrap();
+        let id1_upgraded =
+            resolve_program_with_path(OsStr::new("python"), &wt, &wt, Some(v1_bin.as_os_str()))
+                .unwrap();
+        assert_ne!(id1_upgraded.external_stat, id1.external_stat);
 
         // Missing program returns None.
         assert_eq!(

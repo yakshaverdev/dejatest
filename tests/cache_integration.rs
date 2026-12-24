@@ -178,18 +178,33 @@ fn cache_cli_lifecycle() {
     assert_eq!(String::from_utf8_lossy(&miss.stderr), "err-line\n");
     assert_eq!(line_count(&counter), 1);
 
-    // 2. Repeat run hits cache: replays stdout + stderr + quiet header, skips execution.
+    // 2. Repeat run hits cache: replays stdout + stderr, prints footer at end, skips execution.
     let hit = run_dejatest(&repo, &["--", "sh", "-c", &script]);
     assert_eq!(hit.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&hit.stdout), "val:v1\n");
     let hit_err = String::from_utf8_lossy(&hit.stderr);
+    assert!(hit_err.starts_with("err-line\n"), "stderr={hit_err:?}");
+    let last_err_line = hit_err.lines().last().unwrap_or("");
     assert!(
-        hit_err.contains("dejatest: cached (tree "),
-        "stderr={hit_err:?}"
+        last_err_line.starts_with("dejatest: cached (tree ") && last_err_line.ends_with("exit 0)"),
+        "footer must be last stderr line: stderr={hit_err:?}"
     );
-    assert!(hit_err.contains("exit 0)"), "stderr={hit_err:?}");
-    assert!(hit_err.ends_with("err-line\n"), "stderr={hit_err:?}");
     assert_eq!(line_count(&counter), 1);
+
+    // Unterminated stderr replay separates the footer onto its own line.
+    let no_nl_cmd = ["sh", "-c", "printf 'partial-err' >&2"];
+    assert_eq!(
+        run_dejatest(&repo, &["--", no_nl_cmd[0], no_nl_cmd[1], no_nl_cmd[2]])
+            .status
+            .code(),
+        Some(0)
+    );
+    let no_nl_hit = run_dejatest(&repo, &["--", no_nl_cmd[0], no_nl_cmd[1], no_nl_cmd[2]]);
+    let no_nl_err = String::from_utf8_lossy(&no_nl_hit.stderr);
+    assert!(
+        no_nl_err.starts_with("partial-err\ndejatest: cached (tree "),
+        "stderr={no_nl_err:?}"
+    );
 
     // 3. Tracked edit and untracked file miss; reverting hits original entry.
     fs::write(repo.join("app.txt"), "v2\n").unwrap();
@@ -318,7 +333,7 @@ fn assert_dirty_and_fallback(root: &Path, repo: &Path, counter: &Path, cached_sc
     assert_eq!(stats.status.code(), Some(0));
     let stats_out = String::from_utf8_lossy(&stats.stdout);
     assert!(
-        stats_out.contains("Runs:       15 (3 hits, 12 misses"),
+        stats_out.contains("Runs:       17 (4 hits, 13 misses"),
         "stats={stats_out}"
     );
     assert!(stats_out.contains("3 failed"), "stats={stats_out}");
@@ -825,6 +840,67 @@ fn assert_local_config_env_globs_and_max_age(root: &Path, repo: &Path) {
 
     // Modifying personal local config mid-run prevents caching and reports it in verbose mode.
     assert_local_config_dirty_and_verbose_context(&wt, &local_cfg);
+    assert_negated_ignore_missing_files_and_external_binary(root, &wt, &local_cfg);
+}
+
+fn assert_negated_ignore_missing_files_and_external_binary(
+    root: &Path,
+    wt: &Path,
+    local_cfg: &Path,
+) {
+    // `!pattern` re-includes a file under an ignored directory (including wildcard
+    // exceptions under a single-prefix positive), and missing `files` appear in `--verbose`.
+    fs::create_dir_all(wt.join("docs/fixtures")).unwrap();
+    fs::write(wt.join("docs/ignore.md"), "ig1\n").unwrap();
+    fs::write(wt.join("docs/fixtures/keep.md"), "keep1\n").unwrap();
+    fs::write(
+        local_cfg,
+        "files = [\".env.typo\"]\nignore = [\"docs/\", \"!**/keep.md\"]\n",
+    )
+    .unwrap();
+    let keep_cmd = ["sh", "-c", "cat docs/fixtures/keep.md"];
+    let k1 = run_dejatest(
+        wt,
+        &["--verbose", "--", keep_cmd[0], keep_cmd[1], keep_cmd[2]],
+    );
+    assert_eq!(String::from_utf8_lossy(&k1.stdout), "keep1\n");
+    assert!(
+        String::from_utf8_lossy(&k1.stderr).contains("missing files: .env.typo"),
+        "stderr={}",
+        String::from_utf8_lossy(&k1.stderr)
+    );
+    fs::write(wt.join("docs/ignore.md"), "ig2\n").unwrap();
+    let k2 = run_dejatest(wt, &["--", keep_cmd[0], keep_cmd[1], keep_cmd[2]]);
+    assert!(
+        String::from_utf8_lossy(&k2.stderr).contains("dejatest: cached"),
+        "ignored sibling edit must still hit"
+    );
+    fs::write(wt.join("docs/fixtures/keep.md"), "keep2\n").unwrap();
+    let k3 = run_dejatest(wt, &["--", keep_cmd[0], keep_cmd[1], keep_cmd[2]]);
+    assert_eq!(String::from_utf8_lossy(&k3.stdout), "keep2\n");
+    assert!(!String::from_utf8_lossy(&k3.stderr).contains("dejatest: cached"));
+
+    // Replacing an external executable in place at the same path (including a same-size
+    // edit with a different mtime) invalidates the cache.
+    let ext_bin = root.join("ext-tool");
+    fs::write(&ext_bin, "#!/bin/sh\necho ext-v1\n").unwrap();
+    fs::set_permissions(&ext_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    let ext_str = ext_bin.to_str().unwrap();
+    let e1 = run_dejatest(wt, &["--", ext_str]);
+    assert_eq!(String::from_utf8_lossy(&e1.stdout), "ext-v1\n");
+    let e2 = run_dejatest(wt, &["--", ext_str]);
+    assert!(String::from_utf8_lossy(&e2.stderr).contains("dejatest: cached"));
+    let orig_mtime = fs::metadata(&ext_bin).unwrap().modified().unwrap();
+    fs::write(&ext_bin, "#!/bin/sh\necho ext-v2\n").unwrap();
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&ext_bin)
+        .unwrap()
+        .set_modified(orig_mtime + Duration::from_secs(2))
+        .unwrap();
+    let e3 = run_dejatest(wt, &["--", ext_str]);
+    assert_eq!(String::from_utf8_lossy(&e3.stdout), "ext-v2\n");
+    assert!(!String::from_utf8_lossy(&e3.stderr).contains("dejatest: cached"));
 }
 
 fn assert_local_config_dirty_and_verbose_context(wt: &Path, local_cfg: &Path) {

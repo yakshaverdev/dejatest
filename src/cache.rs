@@ -621,18 +621,18 @@ fn compute_run_snapshot(
     let tree = repo
         .tree_hash_filtered(&scopes, &loaded.config.ignore)
         .map_err(|e| e.to_string())?;
-    let extra_files_hash =
+    let extra_files =
         hash_extra_files(&repo.work_tree, &loaded.config.files).map_err(|e| e.to_string())?;
     let env_snapshot = collect_env(&loaded.config.env);
     let key_context = if verbose {
-        format_key_context(&repo.rel_cwd, &scopes, &env_snapshot)
+        format_key_context(&repo.rel_cwd, &scopes, &env_snapshot, &extra_files.missing)
     } else {
         String::new()
     };
     let resolved_program: Option<ProgramIdentity> = command
         .first()
         .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree));
-    let filtered = !scopes.is_empty() || !loaded.config.ignore.is_empty();
+    let filtered = !scopes.is_empty() || loaded.config.ignore.iter().any(|r| !r.negated);
     let program_canonical_rel = resolved_program
         .as_ref()
         .filter(|p| filtered && p.canonical.is_relative())
@@ -651,14 +651,14 @@ fn compute_run_snapshot(
         env_patterns: &env_patterns,
         scopes: &scopes,
         ignores: &loaded.config.ignore,
-        extra_files_hash: extra_files_hash.as_deref(),
+        extra_files_hash: extra_files.digest.as_deref(),
         program_content_hash: program_content_hash.as_deref(),
     });
     Ok(RunSnapshot {
         tree,
         config: loaded.config,
         config_digests: loaded.digests,
-        extra_files_hash,
+        extra_files_hash: extra_files.digest,
         scopes,
         key_context,
         key,
@@ -1061,17 +1061,21 @@ fn replay_hit(
     entry: &CacheEntry,
     verbose_context: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
-    let header = format_cache_header(&entry.meta, unix_now_secs(), verbose_context);
     let mut stderr = io::stderr();
-    let _ = writeln!(stderr, "{header}");
+    let stderr_needs_newline =
+        entry
+            .output
+            .replay(io::stdout(), &mut stderr)
+            .map_err(|source| CacheError::Io {
+                context: "failed to replay cached output",
+                source,
+            })?;
+    let footer = format_cache_header(&entry.meta, unix_now_secs(), verbose_context);
+    if stderr_needs_newline {
+        let _ = writeln!(stderr);
+    }
+    let _ = writeln!(stderr, "{footer}");
     let _ = stderr.flush();
-    entry
-        .output
-        .replay(io::stdout(), stderr)
-        .map_err(|source| CacheError::Io {
-            context: "failed to replay cached output",
-            source,
-        })?;
 
     Ok(CachedRunReport {
         exit_code: entry.meta.exit_code,
@@ -1104,6 +1108,7 @@ pub fn format_key_context(
     rel_cwd: &Path,
     scopes: &[PathBuf],
     env: &[(OsString, Option<OsString>)],
+    missing_files: &[PathBuf],
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
 
@@ -1162,6 +1167,23 @@ pub fn format_key_context(
             let _ = write!(env_text, " (+{extra_env} more)");
         }
         parts.push(env_text);
+    }
+
+    if !missing_files.is_empty() {
+        let shown: Vec<String> = missing_files
+            .iter()
+            .take(MAX_DIRTY_PATHS_DISPLAYED)
+            .map(|p| sanitize_terminal_text(&p.to_string_lossy()))
+            .collect();
+        let mut missing_text = format!("missing files: {}", shown.join(", "));
+        if missing_files.len() > MAX_DIRTY_PATHS_DISPLAYED {
+            let _ = write!(
+                missing_text,
+                " (+{} more)",
+                missing_files.len() - MAX_DIRTY_PATHS_DISPLAYED
+            );
+        }
+        parts.push(missing_text);
     }
 
     parts.join(", ")
@@ -1430,6 +1452,7 @@ mod tests {
                 ),
                 (OsString::from("CI"), None),
             ],
+            &[PathBuf::from(".env.missing")],
         );
         assert!(
             ctx.contains("cwd apps/web") && ctx.contains("scope backend"),
@@ -1443,6 +1466,10 @@ mod tests {
             !ctx.contains("secret"),
             "custom env value must be hashed: {ctx}"
         );
-        assert_eq!(format_key_context(Path::new(""), &[], &[]), "env none");
+        assert!(
+            ctx.contains("missing files: .env.missing"),
+            "missing files must appear in verbose key context: {ctx}"
+        );
+        assert_eq!(format_key_context(Path::new(""), &[], &[], &[]), "env none");
     }
 }

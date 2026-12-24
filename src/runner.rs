@@ -126,10 +126,16 @@ impl OutputLog {
         })
     }
 
-    pub fn replay(&self, mut stdout: impl Write, mut stderr: impl Write) -> io::Result<()> {
+    /// Replay captured frames to `stdout` and `stderr`.
+    ///
+    /// Returns `Ok(true)` if stderr output was written and did not end with `\n`,
+    /// allowing callers appending a stderr footer to insert a newline without
+    /// re-scanning the framed buffer.
+    pub fn replay(&self, mut stdout: impl Write, mut stderr: impl Write) -> io::Result<bool> {
         let mut stdout_closed = false;
         let mut stderr_closed = false;
         let mut last_stream: Option<StreamKind> = None;
+        let mut last_stderr_byte: Option<u8> = None;
         let mut offset = 0;
 
         while offset < self.framed.len() {
@@ -165,6 +171,9 @@ impl OutputLog {
                     write_ignoring_broken_pipe(&mut stdout, payload, &mut stdout_closed)?;
                 }
                 StreamKind::Stderr => {
+                    if let Some(&last) = payload.last() {
+                        last_stderr_byte = Some(last);
+                    }
                     write_ignoring_broken_pipe(&mut stderr, payload, &mut stderr_closed)?;
                 }
             }
@@ -172,7 +181,7 @@ impl OutputLog {
 
         flush_ignoring_broken_pipe(&mut stdout, &mut stdout_closed)?;
         flush_ignoring_broken_pipe(&mut stderr, &mut stderr_closed)?;
-        Ok(())
+        Ok(last_stderr_byte.is_some_and(|b| b != b'\n'))
     }
 }
 

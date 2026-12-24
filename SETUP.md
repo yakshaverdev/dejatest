@@ -30,13 +30,13 @@ Supported fields (all optional):
 ```toml
 env = ["DB_URL", "APP_*"]        # extra env vars or `*` globs in the cache key
 files = [".env"]                 # repo-relative gitignored regular files (not directories)
-ignore = ["docs/", "**/*.md"]    # repo-relative globs excluded from the tree hash
+ignore = ["docs/", "!docs/fixtures/"] # repo-relative globs excluded (`!` re-includes)
 max_age = "24h"                  # optional expiry (s, m, h, d) for date-sensitive tests
 ```
 
 ## 4. Wire up test commands
 
-- **Local-only:** put a brief note in a repo-specific, gitignored local agent instruction file (for example `CLAUDE.local.md`, and add it to `.git/info/exclude` so git ignores it without modifying `.gitignore`) telling agents to run tests through `dejatest -- ...`.
+- **Local-only:** put a brief note in a repo-specific, gitignored local agent instruction file (for example `CLAUDE.local.md`, and add it to `.git/info/exclude` so git ignores it without modifying `.gitignore`) telling agents to run tests through `dejatest -- ...`. Note that gitignored local instruction files are per-worktree and won't automatically carry over to new worktrees or other agents.
 - **Shared repo:** wrap the repo's test entrypoints with a fallback when `dejatest` is not installed (for example `if command -v dejatest >/dev/null 2>&1; then dejatest -- <cmd>; else <cmd>; fi`, never `dejatest -- <cmd> || <cmd>`), and add a brief note in `AGENTS.md` / `CLAUDE.md` for ad-hoc test runs.
 
 Guidelines:
@@ -45,7 +45,7 @@ Guidelines:
 - Only use repeatable `--scope <path>` if you include **every** input the tests read (shared libraries, root config, lockfiles). If unsure, omit `--scope`.
 - Keep env vars consistent between ad-hoc runs and wrapper scripts (for example `MIX_ENV=test`) so they share cache entries.
 - Do not wrap watch/interactive modes, stateful flags like `--lf`, or runs whose written files are needed afterwards (coverage reports, JUnit XML, build artifacts).
-- `dejatest` only sees git-visible files plus configured `files` and `env` — not live external services/APIs, clocks, uncommitted submodule edits, or gitignored dependency folders (`node_modules`, `.venv`). Skip caching suites whose results depend on those (or use `max_age` where appropriate).
+- `dejatest` only sees git-visible files plus configured `files` and `env` — not live external services/APIs, clocks, git commit history or branch names, uncommitted submodule edits, or gitignored dependency folders (`node_modules`, `.venv`). Skip caching suites whose results depend on those (or use `max_age` where appropriate).
 - `dejatest` caches passing runs (exit 0) only; failures are never stored.
 
 ## 5. Verify a real cache hit
@@ -66,6 +66,6 @@ Run the test command twice:
 Confirm:
 
 1. The first run passes and prints `dejatest: stored (...)`.
-2. The second run prints `dejatest: cached (...)` and skips execution.
-3. The printed `env` / `cwd` / `scope` context matches how agents and scripts will run it.
+2. The second run prints `dejatest: cached (...)` at the end of output and skips execution.
+3. The printed `env` / `cwd` / `scope` context matches how agents and scripts will run it (and no unexpected `missing files:` appear).
 4. If the first run reports `dirty tree: ...`, inspect the listed paths: prevent commands from rewriting tracked files (such as lockfiles), or ignore stray generated files that are not test inputs, then re-verify.

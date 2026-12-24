@@ -44,7 +44,7 @@ dejatest -- mix test
 dejatest -- cargo test
 ```
 
-On a miss, your command runs as normal. Hits print one line to stderr, replay stdout/stderr, and exit 0:
+On a miss, your command runs as normal. Hits replay stdout/stderr, print one line to stderr at the end, and exit 0:
 
 ```text
 dejatest: cached (tree 3fa2c91, 4m ago, 41s, exit 0)
@@ -69,7 +69,7 @@ Optional `.dejatest.toml` at the repo root, or personal `<git-common-dir>/dejate
 ```toml
 env = ["DB_URL", "DATASETS_*"]      # extra env vars or `*` globs in the cache key
 files = [".env"]                    # gitignored files to hash into the key
-ignore = ["docs/", "**/*.md"]       # repo-relative globs excluded from the tree hash
+ignore = ["docs/", "**/*.md"]       # repo-relative globs excluded (`!` exceptions always win, never un-ignore .gitignore)
 max_age = "24h"                     # optional expiry (s, m, h, d)
 ```
 
@@ -84,7 +84,7 @@ max_age = "24h"                     # optional expiry (s, m, h, d)
 
 - Replays output only — does not recreate files a command wrote (build artifacts, coverage, JUnit).
 - Captures output through pipes, so runners may disable color unless forced.
-- Only tracks git-visible files, common test env vars, and configured `files` and `env`. Other gitignored files (`node_modules`, `.venv`), uncommitted submodule edits, external services, and clocks do not invalidate results.
+- Only tracks git-visible files, common test env vars, and configured `files` and `env`. Other gitignored files (`node_modules`, `.venv`), git commit history/branch names, toolchain updates behind version-manager proxies (`rustup`, `mise`), uncommitted submodule edits, external services, and clocks do not invalidate results.
 - Sparse checkouts run uncached. Flaky passes stay cached until inputs change, `max_age` expires, or you pass `--fresh`.
 
 ## License

@@ -29,11 +29,39 @@ const MAX_TOTAL_EXTRA_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PROGRAM_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_AGE_LIMIT_SECS: u64 = 3_650 * 86_400; // 10 years
 
+/// Normalized `ignore` entry from `.dejatest.toml` or local `config.toml`.
+///
+/// Storing `negated` separately from `pattern` ensures literal paths starting
+/// with `!` (such as `./!docs/`) are never misinterpreted as exceptions.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct IgnoreRule {
+    pub negated: bool,
+    pub pattern: String,
+}
+
+impl IgnoreRule {
+    #[must_use]
+    pub fn exclude(pattern: impl Into<String>) -> Self {
+        Self {
+            negated: false,
+            pattern: pattern.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn include(pattern: impl Into<String>) -> Self {
+        Self {
+            negated: true,
+            pattern: pattern.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoConfig {
     pub env: Vec<String>,
     pub files: Vec<PathBuf>,
-    pub ignore: Vec<String>,
+    pub ignore: Vec<IgnoreRule>,
     pub max_age: Option<Duration>,
 }
 
@@ -254,7 +282,7 @@ fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, Conf
             reason: "merged config has too many entries (maximum 256)",
         });
     }
-    let ignore: BTreeSet<String> = repo.ignore.into_iter().chain(local.ignore).collect();
+    let ignore: BTreeSet<IgnoreRule> = repo.ignore.into_iter().chain(local.ignore).collect();
     let max_age = match (repo.max_age, local.max_age) {
         (Some(a), Some(b)) => Some(a.min(b)),
         (Some(a), None) | (None, Some(a)) => Some(a),
@@ -459,7 +487,7 @@ fn normalize_repo_rel_file(
     Ok(normalized)
 }
 
-fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<String, ConfigError> {
+fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule, ConfigError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(ConfigError::InvalidField {
             label,
@@ -468,7 +496,27 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<String, Co
             reason: "pattern cannot be empty or contain NUL",
         });
     }
-    if raw.starts_with(':') {
+    let (negated, inner) = match raw.strip_prefix('!') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    if inner.is_empty() {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "ignore",
+            value: raw.to_string(),
+            reason: "negated pattern cannot be empty",
+        });
+    }
+    if inner.starts_with('!') {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "ignore",
+            value: raw.to_string(),
+            reason: "pattern cannot start with `!!`",
+        });
+    }
+    if inner.starts_with(':') {
         return Err(ConfigError::InvalidField {
             label,
             field: "ignore",
@@ -476,7 +524,7 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<String, Co
             reason: "pattern cannot start with `:`",
         });
     }
-    if raw.starts_with('/') || Path::new(raw).is_absolute() {
+    if inner.starts_with('/') || Path::new(inner).is_absolute() {
         return Err(ConfigError::InvalidField {
             label,
             field: "ignore",
@@ -484,13 +532,13 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<String, Co
             reason: "pattern must be relative to the repository root",
         });
     }
-    let trimmed = raw.trim_start_matches("./");
+    let trimmed = inner.trim_start_matches("./");
     if trimmed.is_empty() || trimmed == "." {
         return Err(ConfigError::InvalidField {
             label,
             field: "ignore",
             value: raw.to_string(),
-            reason: "pattern cannot ignore the entire repository root",
+            reason: "pattern cannot target the entire repository root",
         });
     }
     if trimmed.split('/').any(|seg| seg == "..") {
@@ -503,11 +551,12 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<String, Co
     }
     // Expand trailing `/` to `/**` so wildcard directory patterns like `**/docs/`
     // match files inside those directories under git `:(top,glob)`.
-    if let Some(prefix) = trimmed.strip_suffix('/') {
-        Ok(format!("{prefix}/**"))
+    let pattern = if let Some(prefix) = trimmed.strip_suffix('/') {
+        format!("{prefix}/**")
     } else {
-        Ok(trimmed.to_string())
-    }
+        trimmed.to_string()
+    };
+    Ok(IgnoreRule { negated, pattern })
 }
 
 /// Resolve and validate CLI `--scope` paths relative to `repo.rel_cwd`.
@@ -623,17 +672,28 @@ fn canonicalize_parent_for_scope(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Result of hashing configured extra `files`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ExtraFilesSnapshot {
+    /// Combined SHA-256 hex digest when `files` is non-empty.
+    pub digest: Option<String>,
+    /// Configured file paths that do not exist on disk (or are dangling symlinks).
+    pub missing: Vec<PathBuf>,
+}
+
 /// Hash the state, execute permissions, and contents of configured extra `files`
-/// (typically gitignored files such as `.env`). Returns `Ok(None)` when `files` is empty.
+/// (typically gitignored files such as `.env`). Returns default (`digest: None`)
+/// when `files` is empty.
 pub fn hash_extra_files(
     work_tree: &Path,
     files: &[PathBuf],
-) -> Result<Option<String>, ConfigError> {
+) -> Result<ExtraFilesSnapshot, ConfigError> {
     if files.is_empty() {
-        return Ok(None);
+        return Ok(ExtraFilesSnapshot::default());
     }
 
     let mut hasher = Sha256::new();
+    let mut missing = Vec::new();
     let mut total_bytes: u64 = 0;
     update_len(&mut hasher, files.len());
 
@@ -650,6 +710,7 @@ pub fn hash_extra_files(
                 ) =>
             {
                 hasher.update([0u8]); // Absent
+                missing.push(rel.clone());
                 continue;
             }
             Err(source) => return Err(ConfigError::Io { path: full, source }),
@@ -669,6 +730,7 @@ pub fn hash_extra_files(
                 {
                     hasher.update([2u8]); // Dangling symlink
                     update_bytes(&mut hasher, target.as_os_str().as_encoded_bytes());
+                    missing.push(rel.clone());
                 }
                 Err(source) => return Err(ConfigError::Io { path: full, source }),
                 Ok(target_meta) => {
@@ -704,7 +766,10 @@ pub fn hash_extra_files(
         }
     }
 
-    Ok(Some(digest_to_hex(hasher.finalize().as_slice())))
+    Ok(ExtraFilesSnapshot {
+        digest: Some(digest_to_hex(hasher.finalize().as_slice())),
+        missing,
+    })
 }
 
 /// Hash an in-repository executable (referenced by its worktree-relative canonical
@@ -914,10 +979,17 @@ max_age = "24h"
             loaded.config.files,
             vec![PathBuf::from(".env"), PathBuf::from("sub/local.env")]
         );
-        assert_eq!(loaded.config.ignore, vec!["**/*.md", "docs/**"]);
+        assert_eq!(
+            loaded.config.ignore,
+            vec![
+                IgnoreRule::exclude("**/*.md"),
+                IgnoreRule::exclude("docs/**"),
+            ]
+        );
         assert_eq!(loaded.config.max_age, Some(Duration::from_secs(24 * 3_600)));
 
-        // Personal local config in `<common_dir>/dejatest/config.toml` merges with repo config.
+        // Personal local config in `<common_dir>/dejatest/config.toml` merges with repo config,
+        // including `!` ignore exceptions overriding repo-level ignore rules and literal `./!dir/`.
         let common_dir = tmp.0.join(".git");
         fs::create_dir_all(common_dir.join("dejatest")).unwrap();
         fs::write(
@@ -925,7 +997,7 @@ max_age = "24h"
             r#"
 env = ["API_KEY", "DB_URL"]
 files = [".env.local"]
-ignore = ["notes/"]
+ignore = ["notes/", "./!literal/", "!./docs/fixtures/"]
 max_age = "30m"
 "#,
         )
@@ -945,7 +1017,16 @@ max_age = "30m"
                 PathBuf::from("sub/local.env"),
             ]
         );
-        assert_eq!(merged.config.ignore, vec!["**/*.md", "docs/**", "notes/**"]);
+        assert_eq!(
+            merged.config.ignore,
+            vec![
+                IgnoreRule::exclude("!literal/**"),
+                IgnoreRule::exclude("**/*.md"),
+                IgnoreRule::exclude("docs/**"),
+                IgnoreRule::exclude("notes/**"),
+                IgnoreRule::include("docs/fixtures/**"),
+            ]
+        );
         assert_eq!(
             merged.config.max_age,
             Some(Duration::from_secs(30 * 60)),
@@ -977,6 +1058,10 @@ max_age = "30m"
             ("pathspec magic", r#"ignore = [":(icase)docs"]"#),
             ("absolute ignore", r#"ignore = ["/docs"]"#),
             ("escaping ignore", r#"ignore = ["../docs"]"#),
+            ("bare bang ignore", r#"ignore = ["!"]"#),
+            ("double bang ignore", r#"ignore = ["docs/", "!!docs/a"]"#),
+            ("negated root ignore", r#"ignore = ["docs/", "!."]"#),
+            ("negated magic ignore", r#"ignore = ["docs/", "!:docs"]"#),
             ("empty max_age", r#"max_age = """#),
             ("zero max_age", r#"max_age = "0h""#),
             ("unitless max_age", r#"max_age = "60""#),
@@ -993,22 +1078,25 @@ max_age = "30m"
             );
         }
 
-        // Extra file hashing distinguishes absent, present, edited, exec bit, and symlink states.
+        // Extra file hashing distinguishes absent, present, edited, exec bit, and symlink states,
+        // and reports missing/dangling entries.
         let files = vec![PathBuf::from(".env")];
-        let h_absent = hash_extra_files(&tmp.0, &files).unwrap().unwrap();
+        let snap_absent = hash_extra_files(&tmp.0, &files).unwrap();
+        let h_absent = snap_absent.digest.unwrap();
+        assert_eq!(snap_absent.missing, vec![PathBuf::from(".env")]);
         fs::write(tmp.0.join(".env"), "A=1\n").unwrap();
-        let h_v1 = hash_extra_files(&tmp.0, &files).unwrap().unwrap();
+        let snap_v1 = hash_extra_files(&tmp.0, &files).unwrap();
+        let h_v1 = snap_v1.digest.unwrap();
+        assert_eq!(snap_v1.missing, Vec::<PathBuf>::new());
         fs::write(tmp.0.join(".env"), "A=2\n").unwrap();
-        let h_v2 = hash_extra_files(&tmp.0, &files).unwrap().unwrap();
+        let h_v2 = hash_extra_files(&tmp.0, &files).unwrap().digest.unwrap();
         assert_ne!(h_absent, h_v1);
         assert_ne!(h_v1, h_v2);
 
         // Path beneath a regular file (NotADirectory) hashes as absent rather than erroring.
-        assert!(
-            hash_extra_files(&tmp.0, &[PathBuf::from(".env/child")])
-                .unwrap()
-                .is_some()
-        );
+        let snap_not_dir = hash_extra_files(&tmp.0, &[PathBuf::from(".env/child")]).unwrap();
+        assert!(snap_not_dir.digest.is_some());
+        assert_eq!(snap_not_dir.missing, vec![PathBuf::from(".env/child")]);
 
         // Directory in `files` is rejected.
         fs::create_dir(tmp.0.join("dir_entry")).unwrap();
@@ -1021,9 +1109,9 @@ max_age = "30m"
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
             fs::set_permissions(tmp.0.join(".env"), fs::Permissions::from_mode(0o644)).unwrap();
-            let h_noexec = hash_extra_files(&tmp.0, &files).unwrap().unwrap();
+            let h_noexec = hash_extra_files(&tmp.0, &files).unwrap().digest.unwrap();
             fs::set_permissions(tmp.0.join(".env"), fs::Permissions::from_mode(0o755)).unwrap();
-            let h_exec = hash_extra_files(&tmp.0, &files).unwrap().unwrap();
+            let h_exec = hash_extra_files(&tmp.0, &files).unwrap().digest.unwrap();
             assert_ne!(
                 h_noexec, h_exec,
                 "execute permission must change extra file hash"
@@ -1031,11 +1119,15 @@ max_age = "30m"
 
             fs::remove_file(tmp.0.join(".env")).unwrap();
             symlink(tmp.0.join("missing-target"), tmp.0.join(".env")).unwrap();
-            let h_dangling = hash_extra_files(&tmp.0, &files).unwrap().unwrap();
+            let snap_dangling = hash_extra_files(&tmp.0, &files).unwrap();
+            let h_dangling = snap_dangling.digest.unwrap();
+            assert_eq!(snap_dangling.missing, vec![PathBuf::from(".env")]);
             assert_ne!(h_dangling, h_absent);
 
             fs::write(tmp.0.join("missing-target"), "A=1\n").unwrap();
-            let h_symlink_file = hash_extra_files(&tmp.0, &files).unwrap().unwrap();
+            let snap_symlink = hash_extra_files(&tmp.0, &files).unwrap();
+            let h_symlink_file = snap_symlink.digest.unwrap();
+            assert_eq!(snap_symlink.missing, Vec::<PathBuf>::new());
             assert_ne!(h_symlink_file, h_dangling);
         }
     }

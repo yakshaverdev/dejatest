@@ -316,8 +316,9 @@ impl StatsSummary {
             } else {
                 misses += 1;
                 spent_ms = spent_ms.saturating_add(ev.duration_ms);
-                // Exclude interrupted runs from Avg/Last so Ctrl-C doesn't skew suite timing.
-                if ev.outcome != EventOutcome::Interrupted {
+                // Exclude failed and interrupted runs from Avg/Last so fast failures
+                // or Ctrl-C don't skew passing suite timing.
+                if !matches!(ev.outcome, EventOutcome::Interrupted | EventOutcome::Failed) {
                     entry.real_runs += 1;
                     entry.real_total_ms = entry.real_total_ms.saturating_add(ev.duration_ms);
                     entry.last_real_ms = Some(ev.duration_ms);
@@ -515,11 +516,12 @@ mod tests {
             mk_event(RunOutcome::MissStored, &["mix", "test"], 10_000, 0),
             mk_event(RunOutcome::Hit, &["mix", "test"], 0, 10_000),
             mk_event(RunOutcome::DirtyTree, &["mix", "test"], 20_000, 0),
+            mk_event(RunOutcome::Failed, &["mix", "test"], 100, 0),
             mk_event(RunOutcome::Interrupted, &["mix", "test"], 200, 0),
             mk_event(RunOutcome::MissStored, &["echo", "a b\x1b[31m"], 2_000, 0),
             mk_event(RunOutcome::MissStored, &["echo", "a", "b"], 2_000, 0),
         ];
-        for ev in &events[..4] {
+        for ev in &events[..5] {
             log.append(ev).unwrap();
         }
         // Inject invalid UTF-8 and a torn trailing line (no newline); next append must recover.
@@ -529,14 +531,14 @@ mod tests {
             .unwrap();
         raw.write_all(b"\xc3\n{partial-torn-line").unwrap();
         drop(raw);
-        for ev in &events[4..] {
+        for ev in &events[5..] {
             log.append(ev).unwrap();
         }
 
         let loaded = log.read_all().unwrap();
         assert_eq!(
             loaded.len(),
-            6,
+            7,
             "corrupt lines skipped without losing next event"
         );
 
@@ -556,17 +558,20 @@ mod tests {
         assert_eq!(
             mix.avg_real_ms(),
             Some(15_000),
-            "interrupted run must not skew avg"
+            "failed and interrupted runs must not skew avg"
         );
         assert_eq!(
             mix.last_real_ms,
             Some(20_000),
-            "interrupted run must not overwrite last"
+            "failed and interrupted runs must not overwrite last"
         );
 
         let rendered = summary.render();
-        assert!(rendered.contains("6 (1 hits, 5 misses"), "{rendered}");
-        assert!(rendered.contains("1 dirty, 1 interrupted"), "{rendered}");
+        assert!(rendered.contains("7 (1 hits, 6 misses"), "{rendered}");
+        assert!(
+            rendered.contains("1 failed, 1 dirty, 1 interrupted"),
+            "{rendered}"
+        );
 
         // Trimming drops oldest lines, keeps the newest event, and stays within max_bytes.
         let newest = mk_event(RunOutcome::FreshStored, &["newest-cmd"], 1_000, 0);
