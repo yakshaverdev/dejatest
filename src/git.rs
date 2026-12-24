@@ -135,7 +135,7 @@ impl fmt::Display for GitError {
                 f.write_str("sparse-checkout worktrees are not supported for caching")
             }
             Self::EmptyFilteredTree => {
-                f.write_str("filtered tree is empty; check --scope and .dejatest.toml ignore rules")
+                f.write_str("filtered tree is empty; check --scope and config ignore rules")
             }
             Self::Spawn { command, source } => {
                 write!(f, "failed to spawn `{command}`: {source}")

@@ -683,7 +683,7 @@ fn assert_excluded_exit_codes_and_errors(root: &Path, repo: &Path, counter: &Pat
     let exit4_err = String::from_utf8_lossy(&repeat_exit4.stderr);
     assert!(!exit4_err.contains("dejatest: cached"));
     assert!(
-        exit4_err.contains("dejatest: not cached (exit code 4 excluded by .dejatest.toml)"),
+        exit4_err.contains("dejatest: not cached (exit code 4 excluded by config)"),
         "stderr={exit4_err:?}"
     );
     assert_eq!(line_count(counter), 10);
@@ -702,6 +702,114 @@ fn assert_excluded_exit_codes_and_errors(root: &Path, repo: &Path, counter: &Pat
     assert_eq!(bad_cfg.status.code(), Some(0));
     assert_eq!(String::from_utf8_lossy(&bad_cfg.stdout), "still-runs\n");
     assert!(String::from_utf8_lossy(&bad_cfg.stderr).contains("invalid .dejatest.toml"));
+
+    assert_local_config_env_globs_and_max_age(root, repo);
+}
+
+fn assert_local_config_env_globs_and_max_age(root: &Path, repo: &Path) {
+    // 8. Personal `<git-common-dir>/dejatest/config.toml` works with zero repo files,
+    //    supports env globs + `max_age`, and is shared across linked worktrees.
+    fs::remove_file(repo.join(".dejatest.toml")).unwrap();
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-q", "-m", "snapshot for worktree"]);
+    let local_cfg = repo.join(".git/dejatest/config.toml");
+    fs::create_dir_all(local_cfg.parent().unwrap()).unwrap();
+    fs::write(
+        &local_cfg,
+        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nno_cache_exit_codes = [4]\nmax_age = \"60s\"\n",
+    )
+    .unwrap();
+
+    let wt = root.join("local-cfg-wt");
+    run_git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-q",
+            "-b",
+            "local-cfg",
+            wt.to_str().unwrap(),
+        ],
+    );
+    let local_cmd = [
+        "sh",
+        "-c",
+        "printf 'v=%s ds=%s\\n' \"$LOCAL_ONLY_VAR\" \"$DATASETS_A\"",
+    ];
+    let l1 = run_dejatest_with_env(
+        repo,
+        &["--", local_cmd[0], local_cmd[1], local_cmd[2]],
+        &[("LOCAL_ONLY_VAR", "a"), ("DATASETS_A", "one")],
+    );
+    assert_eq!(String::from_utf8_lossy(&l1.stdout), "v=a ds=one\n");
+    let l2 = run_dejatest_with_env(
+        &wt,
+        &["--", local_cmd[0], local_cmd[1], local_cmd[2]],
+        &[("LOCAL_ONLY_VAR", "a"), ("DATASETS_A", "one")],
+    );
+    assert!(
+        String::from_utf8_lossy(&l2.stderr).contains("dejatest: cached"),
+        "stderr={}",
+        String::from_utf8_lossy(&l2.stderr)
+    );
+    let l3 = run_dejatest_with_env(
+        &wt,
+        &["--", local_cmd[0], local_cmd[1], local_cmd[2]],
+        &[("LOCAL_ONLY_VAR", "a"), ("DATASETS_A", "two")],
+    );
+    assert_eq!(String::from_utf8_lossy(&l3.stdout), "v=a ds=two\n");
+    assert!(!String::from_utf8_lossy(&l3.stderr).contains("dejatest: cached"));
+
+    // After `max_age = "1s"` elapses, the cached entry expires and re-executes; if
+    // the rerun is uncacheable (exit 4), raising `max_age` must not resurrect it.
+    let exp_flag = root.join("exp_fail");
+    let exp_cmd = format!(
+        "if [ -f '{}' ]; then echo expired-fail >&2; exit 4; else echo expired-ok; fi",
+        exp_flag.display()
+    );
+    assert_eq!(
+        run_dejatest(&wt, &["--", "sh", "-c", &exp_cmd])
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::write(
+        &local_cfg,
+        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nno_cache_exit_codes = [4]\nmax_age = \"1s\"\n",
+    )
+    .unwrap();
+    std::thread::sleep(Duration::from_millis(1_050));
+    fs::write(&exp_flag, "1").unwrap();
+    let expired = run_dejatest(&wt, &["--", "sh", "-c", &exp_cmd]);
+    assert_eq!(expired.status.code(), Some(4));
+    assert!(!String::from_utf8_lossy(&expired.stderr).contains("dejatest: cached"));
+
+    fs::write(
+        &local_cfg,
+        "env = [\"LOCAL_ONLY_VAR\", \"DATASETS_*\"]\nignore = [\"docs/\"]\nno_cache_exit_codes = [4]\nmax_age = \"60s\"\n",
+    )
+    .unwrap();
+    let after_relax = run_dejatest(&wt, &["--", "sh", "-c", &exp_cmd]);
+    assert_eq!(
+        after_relax.status.code(),
+        Some(4),
+        "expired entry disproved by rerun must not resurrect when max_age grows"
+    );
+
+    // Modifying personal local config mid-run prevents caching and reports it in verbose mode.
+    let mut_local_cmd = format!(
+        "echo '# mid-run' >> '{}'; echo mut-local",
+        local_cfg.display()
+    );
+    let mut_local = run_dejatest(&wt, &["--verbose", "--", "sh", "-c", &mut_local_cmd]);
+    assert_eq!(mut_local.status.code(), Some(0));
+    let mut_local_err = String::from_utf8_lossy(&mut_local.stderr);
+    assert!(
+        mut_local_err
+            .contains("dejatest: not cached (dirty tree: <git-common-dir>/dejatest/config.toml)"),
+        "stderr={mut_local_err:?}"
+    );
 }
 
 fn assert_verbose_diagnostics(repo: &Path) {

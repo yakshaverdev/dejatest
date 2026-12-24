@@ -4,20 +4,30 @@ use std::fmt::{self, Write as _};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::git::GitRepo;
+use crate::key::INTERNAL_CONTROL_ENV_VARS;
 
-/// Optional repository configuration file located at the git worktree root.
+/// Optional committed repository configuration file at the git worktree root.
 pub const CONFIG_FILE_NAME: &str = ".dejatest.toml";
+
+/// Optional personal per-repository configuration file inside `<git-common-dir>`,
+/// shared across all worktrees without touching tracked or untracked repo files.
+pub const LOCAL_CONFIG_REL_PATH: &str = "dejatest/config.toml";
+
+/// Human-readable display label for the personal local config file.
+pub const LOCAL_CONFIG_DISPLAY_LABEL: &str = "<git-common-dir>/dejatest/config.toml";
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_EXTRA_FILES_COUNT: usize = 256;
 const MAX_EXTRA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_EXTRA_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_PROGRAM_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_AGE_LIMIT_SECS: u64 = 3_650 * 86_400; // 10 years
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoConfig {
@@ -25,13 +35,33 @@ pub struct RepoConfig {
     pub files: Vec<PathBuf>,
     pub ignore: Vec<String>,
     pub no_cache_exit_codes: Vec<i32>,
+    pub max_age: Option<Duration>,
+}
+
+impl RepoConfig {
+    /// Return only the wildcard patterns (entries containing `*`) from `env`.
+    #[must_use]
+    pub fn env_patterns(&self) -> Vec<String> {
+        self.env
+            .iter()
+            .filter(|entry| entry.contains('*'))
+            .cloned()
+            .collect()
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigDigests {
+    /// SHA-256 hex digest of raw `<work_tree>/.dejatest.toml` when present.
+    pub repo: Option<String>,
+    /// SHA-256 hex digest of raw `<common_dir>/dejatest/config.toml` when present.
+    pub local: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoadedConfig {
     pub config: RepoConfig,
-    /// SHA-256 hex digest of raw `.dejatest.toml` bytes when the file exists.
-    pub raw_sha256: Option<String>,
+    pub digests: ConfigDigests,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -45,6 +75,8 @@ struct RawRepoConfig {
     ignore: Vec<String>,
     #[serde(default)]
     no_cache_exit_codes: Vec<i32>,
+    #[serde(default)]
+    max_age: Option<String>,
 }
 
 #[derive(Debug)]
@@ -61,9 +93,11 @@ pub enum ConfigError {
         path: PathBuf,
     },
     Parse {
+        label: &'static str,
         detail: String,
     },
     InvalidField {
+        label: &'static str,
         field: &'static str,
         value: String,
         reason: &'static str,
@@ -95,15 +129,13 @@ impl fmt::Display for ConfigError {
             Self::NotARegularFile { path } => {
                 write!(f, "`{}` is not a regular file", path.display())
             }
-            Self::Parse { detail } => write!(f, "invalid {CONFIG_FILE_NAME}: {detail}"),
+            Self::Parse { label, detail } => write!(f, "invalid {label}: {detail}"),
             Self::InvalidField {
+                label,
                 field,
                 value,
                 reason,
-            } => write!(
-                f,
-                "invalid {CONFIG_FILE_NAME} `{field}` entry `{value}`: {reason}"
-            ),
+            } => write!(f, "invalid {label} `{field}` entry `{value}`: {reason}"),
             Self::ScopeOutsideRepo { raw } => {
                 write!(f, "invalid --scope `{raw}`: path escapes repository root")
             }
@@ -134,64 +166,132 @@ impl RepoConfig {
     ///
     /// A missing file returns [`LoadedConfig::default()`].
     pub fn load(work_tree: &Path) -> Result<LoadedConfig, ConfigError> {
-        let path = work_tree.join(CONFIG_FILE_NAME);
-        let meta = match fs::metadata(&path) {
-            Ok(m) => m,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                return Ok(LoadedConfig::default());
-            }
-            Err(source) => return Err(ConfigError::Io { path, source }),
-        };
-        if !meta.is_file() {
-            return Err(ConfigError::NotARegularFile { path });
-        }
-        if meta.len() > MAX_CONFIG_BYTES {
-            return Err(ConfigError::TooLarge {
-                path,
-                limit_bytes: MAX_CONFIG_BYTES,
-            });
-        }
+        let (config, repo_digest) =
+            load_single_config_file(&work_tree.join(CONFIG_FILE_NAME), CONFIG_FILE_NAME)?;
+        Ok(LoadedConfig {
+            config,
+            digests: ConfigDigests {
+                repo: repo_digest,
+                local: None,
+            },
+        })
+    }
 
-        let bytes = read_bounded_file(&path, MAX_CONFIG_BYTES)?;
-        let raw_sha256 = Some(sha256_hex(&bytes));
-        let text = String::from_utf8(bytes).map_err(|err| ConfigError::Parse {
-            detail: format!("file is not valid UTF-8: {err}"),
-        })?;
-        let raw: RawRepoConfig = toml::from_str(&text).map_err(|err| ConfigError::Parse {
-            detail: err.to_string(),
-        })?;
-        let config = validate_raw_config(raw)?;
-        Ok(LoadedConfig { config, raw_sha256 })
+    /// Load and merge `<work_tree>/.dejatest.toml` and `<common_dir>/dejatest/config.toml`.
+    ///
+    /// Missing files are ignored; if both exist, each list field is merged as a
+    /// sorted, deduplicated union.
+    pub fn load_for_repo(work_tree: &Path, common_dir: &Path) -> Result<LoadedConfig, ConfigError> {
+        let (repo_cfg, repo_digest) =
+            load_single_config_file(&work_tree.join(CONFIG_FILE_NAME), CONFIG_FILE_NAME)?;
+        let (local_cfg, local_digest) = load_single_config_file(
+            &common_dir.join(LOCAL_CONFIG_REL_PATH),
+            LOCAL_CONFIG_DISPLAY_LABEL,
+        )?;
+        let merged = merge_configs(repo_cfg, local_cfg)?;
+        Ok(LoadedConfig {
+            config: merged,
+            digests: ConfigDigests {
+                repo: repo_digest,
+                local: local_digest,
+            },
+        })
     }
 }
 
-fn validate_raw_config(raw: RawRepoConfig) -> Result<RepoConfig, ConfigError> {
+fn load_single_config_file(
+    path: &Path,
+    label: &'static str,
+) -> Result<(RepoConfig, Option<String>), ConfigError> {
+    let meta = match fs::metadata(path) {
+        Ok(m) => m,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok((RepoConfig::default(), None));
+        }
+        Err(source) => {
+            return Err(ConfigError::Io {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    };
+    if !meta.is_file() {
+        return Err(ConfigError::NotARegularFile {
+            path: path.to_path_buf(),
+        });
+    }
+    if meta.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError::TooLarge {
+            path: path.to_path_buf(),
+            limit_bytes: MAX_CONFIG_BYTES,
+        });
+    }
+
+    let bytes = read_bounded_file(path, MAX_CONFIG_BYTES)?;
+    let raw_sha256 = Some(sha256_hex(&bytes));
+    let text = String::from_utf8(bytes).map_err(|err| ConfigError::Parse {
+        label,
+        detail: format!("file is not valid UTF-8: {err}"),
+    })?;
+    let raw: RawRepoConfig = toml::from_str(&text).map_err(|err| ConfigError::Parse {
+        label,
+        detail: err.to_string(),
+    })?;
+    let config = validate_raw_config(raw, label)?;
+    Ok((config, raw_sha256))
+}
+
+fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, ConfigError> {
+    let env: BTreeSet<String> = repo.env.into_iter().chain(local.env).collect();
+    let files: BTreeSet<PathBuf> = repo.files.into_iter().chain(local.files).collect();
+    if files.len() > MAX_EXTRA_FILES_COUNT {
+        return Err(ConfigError::InvalidField {
+            label: LOCAL_CONFIG_DISPLAY_LABEL,
+            field: "files",
+            value: files.len().to_string(),
+            reason: "merged config has too many entries (maximum 256)",
+        });
+    }
+    let ignore: BTreeSet<String> = repo.ignore.into_iter().chain(local.ignore).collect();
+    let no_cache_exit_codes: BTreeSet<i32> = repo
+        .no_cache_exit_codes
+        .into_iter()
+        .chain(local.no_cache_exit_codes)
+        .collect();
+    let max_age = match (repo.max_age, local.max_age) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) | (None, Some(a)) => Some(a),
+        (None, None) => None,
+    };
+    Ok(RepoConfig {
+        env: env.into_iter().collect(),
+        files: files.into_iter().collect(),
+        ignore: ignore.into_iter().collect(),
+        no_cache_exit_codes: no_cache_exit_codes.into_iter().collect(),
+        max_age,
+    })
+}
+
+fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoConfig, ConfigError> {
     let mut env_set = BTreeSet::new();
     for var in raw.env {
-        if var.is_empty() {
-            return Err(ConfigError::InvalidField {
-                field: "env",
-                value: var,
-                reason: "variable name cannot be empty",
-            });
-        }
-        if var.contains('=') || var.contains('\0') {
-            return Err(ConfigError::InvalidField {
-                field: "env",
-                value: var,
-                reason: "variable name cannot contain `=` or NUL",
-            });
-        }
-        env_set.insert(var);
+        let norm = normalize_env_entry(&var, label)?;
+        env_set.insert(norm);
     }
 
     let mut files_set = BTreeSet::new();
     for entry in raw.files {
-        let norm = normalize_repo_rel_file(&entry, "files")?;
+        let norm = normalize_repo_rel_file(&entry, label, "files")?;
         files_set.insert(norm);
     }
     if files_set.len() > MAX_EXTRA_FILES_COUNT {
         return Err(ConfigError::InvalidField {
+            label,
             field: "files",
             value: files_set.len().to_string(),
             reason: "too many entries (maximum 256)",
@@ -200,7 +300,7 @@ fn validate_raw_config(raw: RawRepoConfig) -> Result<RepoConfig, ConfigError> {
 
     let mut ignore_set = BTreeSet::new();
     for pattern in raw.ignore {
-        let norm = normalize_ignore_pattern(&pattern)?;
+        let norm = normalize_ignore_pattern(&pattern, label)?;
         ignore_set.insert(norm);
     }
 
@@ -208,6 +308,7 @@ fn validate_raw_config(raw: RawRepoConfig) -> Result<RepoConfig, ConfigError> {
     for code in raw.no_cache_exit_codes {
         if !(0..=255).contains(&code) {
             return Err(ConfigError::InvalidField {
+                label,
                 field: "no_cache_exit_codes",
                 value: code.to_string(),
                 reason: "exit code must be between 0 and 255",
@@ -216,17 +317,123 @@ fn validate_raw_config(raw: RawRepoConfig) -> Result<RepoConfig, ConfigError> {
         exit_set.insert(code);
     }
 
+    let max_age = match raw.max_age {
+        Some(raw_age) => Some(parse_max_age(&raw_age, label)?),
+        None => None,
+    };
+
     Ok(RepoConfig {
         env: env_set.into_iter().collect(),
         files: files_set.into_iter().collect(),
         ignore: ignore_set.into_iter().collect(),
         no_cache_exit_codes: exit_set.into_iter().collect(),
+        max_age,
     })
 }
 
-fn normalize_repo_rel_file(raw: &str, field: &'static str) -> Result<PathBuf, ConfigError> {
+fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigError> {
+    if raw.is_empty() {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "env",
+            value: raw.to_string(),
+            reason: "variable name or pattern cannot be empty",
+        });
+    }
+    if raw.contains('=') || raw.contains('\0') {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "env",
+            value: raw.to_string(),
+            reason: "variable name or pattern cannot contain `=` or NUL",
+        });
+    }
+    if INTERNAL_CONTROL_ENV_VARS.contains(&raw) {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "env",
+            value: raw.to_string(),
+            reason: "internal dejatest control variable cannot be added to cache key",
+        });
+    }
+    if raw.contains('*') {
+        if raw.bytes().all(|b| b == b'*') {
+            return Err(ConfigError::InvalidField {
+                label,
+                field: "env",
+                value: raw.to_string(),
+                reason: "pattern cannot be only wildcards (use a prefix/suffix like `APP_*`)",
+            });
+        }
+        // Collapse repeated `*` into a single `*` so `APP_**` and `APP_*` normalize identically.
+        let mut collapsed = String::with_capacity(raw.len());
+        let mut prev_star = false;
+        for ch in raw.chars() {
+            if ch == '*' {
+                if !prev_star {
+                    collapsed.push('*');
+                }
+                prev_star = true;
+            } else {
+                collapsed.push(ch);
+                prev_star = false;
+            }
+        }
+        return Ok(collapsed);
+    }
+    Ok(raw.to_string())
+}
+
+fn parse_max_age(raw: &str, label: &'static str) -> Result<Duration, ConfigError> {
+    let err = |reason: &'static str| ConfigError::InvalidField {
+        label,
+        field: "max_age",
+        value: raw.to_string(),
+        reason,
+    };
+    if !raw.is_ascii() || raw.len() < 2 {
+        return Err(err(
+            "expected positive integer followed by s, m, h, or d (e.g. \"24h\")",
+        ));
+    }
+    let (digits, unit) = raw.split_at(raw.len() - 1);
+    let multiplier: u64 = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
+        _ => {
+            return Err(err(
+                "unit must be s, m, h, or d (e.g. \"30m\", \"24h\", \"7d\")",
+            ));
+        }
+    };
+    if !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(err(
+            "expected positive integer followed by s, m, h, or d (e.g. \"24h\")",
+        ));
+    }
+    let count: u64 = digits
+        .parse()
+        .map_err(|_| err("duration value overflows maximum allowed age"))?;
+    if count == 0 {
+        return Err(err("duration must be at least 1s"));
+    }
+    let secs = count
+        .checked_mul(multiplier)
+        .filter(|&s| s <= MAX_AGE_LIMIT_SECS)
+        .ok_or_else(|| err("duration exceeds maximum of 3650d"))?;
+    Ok(Duration::from_secs(secs))
+}
+
+fn normalize_repo_rel_file(
+    raw: &str,
+    label: &'static str,
+    field: &'static str,
+) -> Result<PathBuf, ConfigError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(ConfigError::InvalidField {
+            label,
             field,
             value: raw.to_string(),
             reason: "path cannot be empty or contain NUL",
@@ -235,6 +442,7 @@ fn normalize_repo_rel_file(raw: &str, field: &'static str) -> Result<PathBuf, Co
     let path = Path::new(raw);
     if path.is_absolute() {
         return Err(ConfigError::InvalidField {
+            label,
             field,
             value: raw.to_string(),
             reason: "path must be relative to the repository root",
@@ -247,6 +455,7 @@ fn normalize_repo_rel_file(raw: &str, field: &'static str) -> Result<PathBuf, Co
             Component::Normal(part) => normalized.push(part),
             Component::ParentDir => {
                 return Err(ConfigError::InvalidField {
+                    label,
                     field,
                     value: raw.to_string(),
                     reason: "path cannot contain `..`",
@@ -254,6 +463,7 @@ fn normalize_repo_rel_file(raw: &str, field: &'static str) -> Result<PathBuf, Co
             }
             Component::RootDir | Component::Prefix(_) => {
                 return Err(ConfigError::InvalidField {
+                    label,
                     field,
                     value: raw.to_string(),
                     reason: "path must be relative to the repository root",
@@ -263,6 +473,7 @@ fn normalize_repo_rel_file(raw: &str, field: &'static str) -> Result<PathBuf, Co
     }
     if normalized.as_os_str().is_empty() {
         return Err(ConfigError::InvalidField {
+            label,
             field,
             value: raw.to_string(),
             reason: "path must refer to a file inside the repository",
@@ -271,9 +482,10 @@ fn normalize_repo_rel_file(raw: &str, field: &'static str) -> Result<PathBuf, Co
     Ok(normalized)
 }
 
-fn normalize_ignore_pattern(raw: &str) -> Result<String, ConfigError> {
+fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<String, ConfigError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(ConfigError::InvalidField {
+            label,
             field: "ignore",
             value: raw.to_string(),
             reason: "pattern cannot be empty or contain NUL",
@@ -281,6 +493,7 @@ fn normalize_ignore_pattern(raw: &str) -> Result<String, ConfigError> {
     }
     if raw.starts_with(':') {
         return Err(ConfigError::InvalidField {
+            label,
             field: "ignore",
             value: raw.to_string(),
             reason: "pattern cannot start with `:`",
@@ -288,6 +501,7 @@ fn normalize_ignore_pattern(raw: &str) -> Result<String, ConfigError> {
     }
     if raw.starts_with('/') || Path::new(raw).is_absolute() {
         return Err(ConfigError::InvalidField {
+            label,
             field: "ignore",
             value: raw.to_string(),
             reason: "pattern must be relative to the repository root",
@@ -296,6 +510,7 @@ fn normalize_ignore_pattern(raw: &str) -> Result<String, ConfigError> {
     let trimmed = raw.trim_start_matches("./");
     if trimmed.is_empty() || trimmed == "." {
         return Err(ConfigError::InvalidField {
+            label,
             field: "ignore",
             value: raw.to_string(),
             reason: "pattern cannot ignore the entire repository root",
@@ -303,6 +518,7 @@ fn normalize_ignore_pattern(raw: &str) -> Result<String, ConfigError> {
     }
     if trimmed.split('/').any(|seg| seg == "..") {
         return Err(ConfigError::InvalidField {
+            label,
             field: "ignore",
             value: raw.to_string(),
             reason: "pattern cannot contain `..`",
@@ -705,28 +921,83 @@ mod tests {
         fs::write(
             tmp.0.join(CONFIG_FILE_NAME),
             r#"
-env = ["REDIS_URL", "DB_URL", "DB_URL"]
+env = ["REDIS_URL", "DB_URL", "DB_URL", "DATASETS_**"]
 files = ["./.env", "sub/local.env", ".env"]
 ignore = ["./docs/", "**/*.md", "docs/"]
 no_cache_exit_codes = [4, 2, 4]
+max_age = "24h"
 "#,
         )
         .unwrap();
         let loaded = RepoConfig::load(&tmp.0).unwrap();
-        assert!(loaded.raw_sha256.is_some());
-        assert_eq!(loaded.config.env, vec!["DB_URL", "REDIS_URL"]);
+        assert!(loaded.digests.repo.is_some());
+        assert!(loaded.digests.local.is_none());
+        assert_eq!(loaded.config.env, vec!["DATASETS_*", "DB_URL", "REDIS_URL"]);
+        assert_eq!(loaded.config.env_patterns(), vec!["DATASETS_*"]);
         assert_eq!(
             loaded.config.files,
             vec![PathBuf::from(".env"), PathBuf::from("sub/local.env")]
         );
         assert_eq!(loaded.config.ignore, vec!["**/*.md", "docs/**"]);
         assert_eq!(loaded.config.no_cache_exit_codes, vec![2, 4]);
+        assert_eq!(loaded.config.max_age, Some(Duration::from_secs(24 * 3_600)));
+
+        // Personal local config in `<common_dir>/dejatest/config.toml` merges with repo config.
+        let common_dir = tmp.0.join(".git");
+        fs::create_dir_all(common_dir.join("dejatest")).unwrap();
+        fs::write(
+            common_dir.join(LOCAL_CONFIG_REL_PATH),
+            r#"
+env = ["API_KEY", "DB_URL"]
+files = [".env.local"]
+ignore = ["notes/"]
+no_cache_exit_codes = [5]
+max_age = "30m"
+"#,
+        )
+        .unwrap();
+        let merged = RepoConfig::load_for_repo(&tmp.0, &common_dir).unwrap();
+        assert!(merged.digests.repo.is_some());
+        assert!(merged.digests.local.is_some());
+        assert_eq!(
+            merged.config.env,
+            vec!["API_KEY", "DATASETS_*", "DB_URL", "REDIS_URL"]
+        );
+        assert_eq!(
+            merged.config.files,
+            vec![
+                PathBuf::from(".env"),
+                PathBuf::from(".env.local"),
+                PathBuf::from("sub/local.env"),
+            ]
+        );
+        assert_eq!(merged.config.ignore, vec!["**/*.md", "docs/**", "notes/**"]);
+        assert_eq!(merged.config.no_cache_exit_codes, vec![2, 4, 5]);
+        assert_eq!(
+            merged.config.max_age,
+            Some(Duration::from_secs(30 * 60)),
+            "shorter max_age must win on merge"
+        );
+
+        // Merged `files` count enforces the 256-entry cap across both config files.
+        let repo_many = RepoConfig {
+            files: (0..200).map(|i| PathBuf::from(format!("r_{i}"))).collect(),
+            ..RepoConfig::default()
+        };
+        let local_many = RepoConfig {
+            files: (0..100).map(|i| PathBuf::from(format!("l_{i}"))).collect(),
+            ..RepoConfig::default()
+        };
+        assert!(merge_configs(repo_many, local_many).is_err());
 
         // Invalid configs (unknown field, escaping file path, pathspec magic, bad exit code) are rejected.
         let bad_configs = [
             ("unknown field", r#"envs = ["FOO"]"#),
             ("empty env", r#"env = [""]"#),
             ("env with equals", r#"env = ["A=B"]"#),
+            ("wildcard-only env", r#"env = ["*"]"#),
+            ("double-wildcard-only env", r#"env = ["**"]"#),
+            ("internal control env", r#"env = ["DEJATEST_VERBOSE"]"#),
             ("escaping file", r#"files = ["../secret"]"#),
             ("absolute file", r#"files = ["/etc/passwd"]"#),
             ("dot file", r#"files = ["."]"#),
@@ -735,6 +1006,13 @@ no_cache_exit_codes = [4, 2, 4]
             ("escaping ignore", r#"ignore = ["../docs"]"#),
             ("negative exit code", "no_cache_exit_codes = [-1]"),
             ("exit code > 255", "no_cache_exit_codes = [256]"),
+            ("empty max_age", r#"max_age = """#),
+            ("zero max_age", r#"max_age = "0h""#),
+            ("unitless max_age", r#"max_age = "60""#),
+            ("bad unit max_age", r#"max_age = "1y""#),
+            ("negative max_age", r#"max_age = "-5m""#),
+            ("non-ascii max_age", r#"max_age = "24ｈ""#),
+            ("excessive max_age", r#"max_age = "4000d""#),
         ];
         for (label, content) in bad_configs {
             fs::write(tmp.0.join(CONFIG_FILE_NAME), content).unwrap();

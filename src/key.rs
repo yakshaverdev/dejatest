@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fmt::{self, Write as _};
@@ -8,7 +8,14 @@ use sha2::{Digest, Sha256};
 
 use crate::git::TreeHash;
 
-const KEY_VERSION: &[u8] = b"dejatest-key-v2";
+const KEY_VERSION: &[u8] = b"dejatest-key-v3";
+
+pub(crate) const INTERNAL_CONTROL_ENV_VARS: &[&str] = &[
+    "DEJATEST_ACTIVE",
+    "DEJATEST_DISABLE",
+    "DEJATEST_FRESH",
+    "DEJATEST_VERBOSE",
+];
 
 /// Environment variables that commonly alter test execution or output.
 pub const DEFAULT_ENV_VARS: &[&str] = &[
@@ -71,6 +78,7 @@ pub struct CacheKeyInput<'a> {
     pub command: &'a [OsString],
     pub resolved_program: Option<&'a ProgramIdentity>,
     pub env: Vec<(OsString, Option<OsString>)>,
+    pub env_patterns: &'a [String],
     pub scopes: &'a [PathBuf],
     pub ignores: &'a [String],
     pub extra_files_hash: Option<&'a str>,
@@ -114,6 +122,11 @@ impl CacheKey {
                 }
                 None => hasher.update([0u8]),
             }
+        }
+
+        update_len(&mut hasher, input.env_patterns.len());
+        for pattern in input.env_patterns {
+            update_bytes(&mut hasher, pattern.as_bytes());
         }
 
         update_len(&mut hasher, input.scopes.len());
@@ -162,17 +175,105 @@ pub fn collect_default_env() -> Vec<(OsString, Option<OsString>)> {
     collect_env(&[])
 }
 
-/// Snapshot the union of [`DEFAULT_ENV_VARS`] and `extra_vars` (deduplicated).
+/// Snapshot [`DEFAULT_ENV_VARS`] plus `extra_specs` (exact names and `*` globs).
+///
+/// Exact names are always recorded (preserving unset vs empty). Glob patterns
+/// match against currently set process variables, excluding internal
+/// `DEJATEST_*` control variables.
 #[must_use]
-pub fn collect_env(extra_vars: &[String]) -> Vec<(OsString, Option<OsString>)> {
-    let mut names: BTreeSet<&str> = DEFAULT_ENV_VARS.iter().copied().collect();
-    for var in extra_vars {
-        names.insert(var.as_str());
+pub fn collect_env(extra_specs: &[String]) -> Vec<(OsString, Option<OsString>)> {
+    let has_globs = extra_specs.iter().any(|s| s.contains('*'));
+    if !has_globs {
+        let mut out: BTreeMap<OsString, Option<OsString>> = BTreeMap::new();
+        for &name in DEFAULT_ENV_VARS {
+            out.insert(OsString::from(name), env::var_os(name));
+        }
+        for name in extra_specs {
+            out.entry(OsString::from(name))
+                .or_insert_with(|| env::var_os(name));
+        }
+        return out.into_iter().collect();
     }
-    names
-        .into_iter()
-        .map(|name| (OsString::from(name), env::var_os(name)))
-        .collect()
+
+    let snapshot: Vec<(OsString, OsString)> = env::vars_os().collect();
+    collect_env_from(extra_specs, &snapshot)
+}
+
+#[must_use]
+pub fn collect_env_from(
+    extra_specs: &[String],
+    process_env: &[(OsString, OsString)],
+) -> Vec<(OsString, Option<OsString>)> {
+    let mut env_lookup: BTreeMap<&OsStr, &OsStr> = BTreeMap::new();
+    for (k, v) in process_env {
+        env_lookup.insert(k.as_os_str(), v.as_os_str());
+    }
+
+    let mut out: BTreeMap<OsString, Option<OsString>> = BTreeMap::new();
+    for &name in DEFAULT_ENV_VARS {
+        let key = OsStr::new(name);
+        out.insert(
+            key.to_os_string(),
+            env_lookup.get(key).map(|v| (*v).to_os_string()),
+        );
+    }
+
+    let mut globs: Vec<&[u8]> = Vec::new();
+    for spec in extra_specs {
+        if spec.contains('*') {
+            globs.push(spec.as_bytes());
+        } else {
+            let key = OsStr::new(spec);
+            out.entry(key.to_os_string())
+                .or_insert_with(|| env_lookup.get(key).map(|v| (*v).to_os_string()));
+        }
+    }
+
+    if !globs.is_empty() {
+        for (name, val) in process_env {
+            let raw = name.as_encoded_bytes();
+            if INTERNAL_CONTROL_ENV_VARS
+                .iter()
+                .any(|&v| v.as_bytes() == raw)
+            {
+                continue;
+            }
+            if globs.iter().any(|pat| wildcard_match(pat, raw)) {
+                out.insert(name.clone(), Some(val.clone()));
+            }
+        }
+    }
+
+    out.into_iter().collect()
+}
+
+/// Iterative O(pattern * text) `*` glob matcher over raw bytes (no exponential backtracking).
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut p, mut t) = (0usize, 0usize);
+    let mut star_idx: Option<usize> = None;
+    let mut match_idx = 0usize;
+
+    while t < text.len() {
+        if p < pattern.len() && pattern[p] == b'*' {
+            star_idx = Some(p);
+            match_idx = t;
+            p += 1;
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
+        } else if let Some(star) = star_idx {
+            p = star + 1;
+            match_idx += 1;
+            t = match_idx;
+        } else {
+            return false;
+        }
+    }
+
+    while p < pattern.len() && pattern[p] == b'*' {
+        p += 1;
+    }
+    p == pattern.len()
 }
 
 /// Resolve `program` to a [`ProgramIdentity`] for cache keying.
@@ -299,6 +400,7 @@ mod tests {
             command,
             resolved_program,
             env,
+            env_patterns: &[],
             scopes: &[],
             ignores: &[],
             extra_files_hash: None,
@@ -402,6 +504,7 @@ mod tests {
         prog: &ProgramIdentity,
         env: &[(OsString, Option<OsString>)],
     ) {
+        let env_patterns = ["DATASETS_*".to_string()];
         let scopes = [PathBuf::from("backend")];
         let ignores = ["docs/".to_string()];
         let mk = || CacheKeyInput {
@@ -410,6 +513,7 @@ mod tests {
             command,
             resolved_program: Some(prog),
             env: env.to_vec(),
+            env_patterns: &[],
             scopes: &[],
             ignores: &[],
             extra_files_hash: None,
@@ -417,6 +521,13 @@ mod tests {
             no_cache_exit_codes: &[],
         };
         let cases = [
+            (
+                "env patterns",
+                CacheKeyInput {
+                    env_patterns: &env_patterns,
+                    ..mk()
+                },
+            ),
             (
                 "scopes",
                 CacheKeyInput {
@@ -460,6 +571,37 @@ mod tests {
                 "case must invalidate key: {label}"
             );
         }
+
+        // Wildcard env collection matches prefix/suffix/middle globs and skips DEJATEST_* controls.
+        let fake_env = vec![
+            (OsString::from("DATASETS_DIR"), OsString::from("/data")),
+            (OsString::from("DATASETS_*X"), OsString::from("star")),
+            (OsString::from("REDIS_URL"), OsString::from("redis://1")),
+            (OsString::from("APP_PROD_KEY"), OsString::from("k1")),
+            (OsString::from("UNRELATED"), OsString::from("x")),
+            (OsString::from("DEJATEST_VERBOSE"), OsString::from("1")),
+        ];
+        let specs = vec![
+            "DATASETS_*".to_string(),
+            "*_URL".to_string(),
+            "APP_*_KEY".to_string(),
+            "*_VERBOSE".to_string(),
+            "EXACT_MISSING".to_string(),
+        ];
+        let collected = collect_env_from(&specs, &fake_env);
+        let lookup = |k: &str| {
+            collected
+                .iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, val)| val.clone())
+        };
+        assert_eq!(lookup("DATASETS_DIR"), Some(Some(OsString::from("/data"))));
+        assert_eq!(lookup("DATASETS_*X"), Some(Some(OsString::from("star"))));
+        assert_eq!(lookup("REDIS_URL"), Some(Some(OsString::from("redis://1"))));
+        assert_eq!(lookup("APP_PROD_KEY"), Some(Some(OsString::from("k1"))));
+        assert_eq!(lookup("EXACT_MISSING"), Some(None));
+        assert_eq!(lookup("UNRELATED"), None);
+        assert_eq!(lookup("DEJATEST_VERBOSE"), None);
     }
 
     #[cfg(unix)]

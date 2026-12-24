@@ -11,7 +11,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::config::{RepoConfig, hash_extra_files, hash_in_repo_program, resolve_scopes};
+use crate::config::{
+    ConfigDigests, LOCAL_CONFIG_DISPLAY_LABEL, RepoConfig, hash_extra_files, hash_in_repo_program,
+    resolve_scopes,
+};
 use crate::git::{GitRepo, TreeHash, sanitize_terminal_text};
 use crate::key::{CacheKey, CacheKeyInput, ProgramIdentity, collect_env, resolve_program_for_key};
 use crate::runner::{
@@ -38,6 +41,8 @@ pub struct EntryMeta {
     pub exit_code: i32,
     pub duration_ms: u64,
     pub created_unix_secs: u64,
+    #[serde(default)]
+    pub created_unix_ms: Option<u64>,
     pub output_len: u64,
     pub output_sha256: String,
 }
@@ -57,11 +62,13 @@ impl CacheEntry {
         output: OutputLog,
     ) -> Self {
         let framed = output.as_framed_bytes();
+        let now_ms = unix_now_ms();
         let meta = EntryMeta {
             tree_hash: tree_hash.as_str().to_string(),
             exit_code,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
-            created_unix_secs: unix_now_secs(),
+            created_unix_secs: now_ms / 1_000,
+            created_unix_ms: Some(now_ms),
             output_len: u64::try_from(framed.len()).unwrap_or(u64::MAX),
             output_sha256: sha256_hex(framed),
         };
@@ -255,6 +262,13 @@ impl CacheStore {
 
     #[must_use]
     pub fn load(&self, key: &CacheKey) -> Option<CacheEntry> {
+        self.load_if_fresh(key, None)
+    }
+
+    /// Load a cached entry only if it exists, passes integrity checks, and is
+    /// younger than `max_age` (when set). Expired entries do not bump LRU mtime.
+    #[must_use]
+    pub fn load_if_fresh(&self, key: &CacheKey, max_age: Option<Duration>) -> Option<CacheEntry> {
         let path = self.entry_path(key);
         let meta = fs::metadata(&path).ok()?;
         if meta.len() > MAX_ENTRY_BYTES {
@@ -262,6 +276,9 @@ impl CacheStore {
         }
         let bytes = fs::read(&path).ok()?;
         let entry = CacheEntry::decode(&bytes).ok()?;
+        if is_entry_expired(&entry.meta, max_age, unix_now_ms()) {
+            return None;
+        }
         // Best-effort touch so eviction behaves as LRU rather than FIFO.
         let _ = OpenOptions::new()
             .write(true)
@@ -474,7 +491,7 @@ pub struct RunOptions {
 struct RunSnapshot {
     tree: TreeHash,
     config: RepoConfig,
-    config_sha256: Option<String>,
+    config_digests: ConfigDigests,
     extra_files_hash: Option<String>,
     scopes: Vec<PathBuf>,
     key: CacheKey,
@@ -484,8 +501,8 @@ struct RunSnapshot {
 ///
 /// Falls back to running `command` directly uncached when disabled via
 /// `DEJATEST_DISABLE`, nested inside a `dejatest` run (`DEJATEST_ACTIVE`),
-/// outside a supported git repo, on invalid `.dejatest.toml`/`--scope`, or
-/// when the cache directory is not writable.
+/// outside a supported git repo, on invalid config/`--scope`, or when the
+/// cache directory is not writable.
 pub fn execute_cached(
     command: &[OsString],
     cwd: &Path,
@@ -572,7 +589,8 @@ fn compute_run_snapshot(
     cwd: &Path,
     raw_scopes: &[OsString],
 ) -> Result<RunSnapshot, String> {
-    let loaded = RepoConfig::load(&repo.work_tree).map_err(|e| e.to_string())?;
+    let loaded =
+        RepoConfig::load_for_repo(&repo.work_tree, &repo.common_dir).map_err(|e| e.to_string())?;
     let scopes = resolve_scopes(raw_scopes, repo).map_err(|e| e.to_string())?;
     let tree = repo
         .tree_hash_filtered(&scopes, &loaded.config.ignore)
@@ -592,12 +610,14 @@ fn compute_run_snapshot(
         Some(rel) => hash_in_repo_program(&repo.work_tree, rel).map_err(|e| e.to_string())?,
         None => None,
     };
+    let env_patterns = loaded.config.env_patterns();
     let key = CacheKey::compute(CacheKeyInput {
         tree_hash: &tree,
         rel_cwd: &repo.rel_cwd,
         command,
         resolved_program: resolved_program.as_ref(),
         env: env_snapshot,
+        env_patterns: &env_patterns,
         scopes: &scopes,
         ignores: &loaded.config.ignore,
         extra_files_hash: extra_files_hash.as_deref(),
@@ -607,7 +627,7 @@ fn compute_run_snapshot(
     Ok(RunSnapshot {
         tree,
         config: loaded.config,
-        config_sha256: loaded.raw_sha256,
+        config_digests: loaded.digests,
         extra_files_hash,
         scopes,
         key,
@@ -677,7 +697,7 @@ fn prepare_locked_run(
 
     for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
         // Fast path: serve existing entry without touching the lock.
-        if !fresh && let Some(entry) = store.load(&snapshot.key) {
+        if !fresh && let Some(entry) = store.load_if_fresh(&snapshot.key, snapshot.config.max_age) {
             return LockStep::Hit(entry);
         }
 
@@ -721,7 +741,7 @@ fn prepare_locked_run(
         }
 
         // Re-check after acquiring the lock: another agent may have just stored it.
-        if !fresh && let Some(entry) = store.load(&snapshot.key) {
+        if !fresh && let Some(entry) = store.load_if_fresh(&snapshot.key, snapshot.config.max_age) {
             drop(lock);
             return LockStep::Hit(entry);
         }
@@ -835,21 +855,17 @@ fn finalize_run_storage(
         return RunOutcome::Interrupted;
     }
     if snapshot.config.no_cache_exit_codes.contains(&exit_code) {
-        if fresh {
-            invalidate_stale_entry(store, &snapshot.key);
-        }
+        invalidate_stale_entry(store, &snapshot.key);
         if verbose {
             let _ = writeln!(
                 io::stderr(),
-                "dejatest: not cached (exit code {exit_code} excluded by .dejatest.toml)"
+                "dejatest: not cached (exit code {exit_code} excluded by config)"
             );
         }
         return RunOutcome::ExcludedExitCode;
     }
     if output.is_truncated() {
-        if fresh {
-            invalidate_stale_entry(store, &snapshot.key);
-        }
+        invalidate_stale_entry(store, &snapshot.key);
         if verbose {
             let _ = writeln!(
                 io::stderr(),
@@ -865,7 +881,7 @@ fn finalize_run_storage(
     // storing a mismatched result.
     let after_res = compute_state();
     let unchanged = after_res.as_ref().is_ok_and(|after| {
-        after.key == snapshot.key && after.config_sha256 == snapshot.config_sha256
+        after.key == snapshot.key && after.config_digests == snapshot.config_digests
     });
 
     if unchanged {
@@ -888,16 +904,12 @@ fn finalize_run_storage(
             }
             Err(err) => {
                 let _ = writeln!(io::stderr(), "dejatest: warning: {err}");
-                if fresh {
-                    invalidate_stale_entry(store, &snapshot.key);
-                }
+                invalidate_stale_entry(store, &snapshot.key);
                 RunOutcome::Uncached
             }
         }
     } else {
-        if fresh {
-            invalidate_stale_entry(store, &snapshot.key);
-        }
+        invalidate_stale_entry(store, &snapshot.key);
         if verbose {
             let detail = describe_dirty_inputs(repo, snapshot, &after_res);
             let _ = writeln!(io::stderr(), "dejatest: not cached ({detail})");
@@ -938,8 +950,11 @@ fn describe_dirty_inputs(
         }
     };
 
-    if after.config_sha256 != before.config_sha256 && !tree_included_config {
+    if after.config_digests.repo != before.config_digests.repo && !tree_included_config {
         push_item(crate::config::CONFIG_FILE_NAME);
+    }
+    if after.config_digests.local != before.config_digests.local {
+        push_item(LOCAL_CONFIG_DISPLAY_LABEL);
     }
     if after.extra_files_hash != before.extra_files_hash {
         push_item("configured files");
@@ -1049,10 +1064,24 @@ fn format_age(age_secs: u64) -> String {
     }
 }
 
-fn unix_now_secs() -> u64 {
+fn is_entry_expired(meta: &EntryMeta, max_age: Option<Duration>, now_unix_ms: u64) -> bool {
+    let created_ms = meta
+        .created_unix_ms
+        .unwrap_or_else(|| meta.created_unix_secs.saturating_mul(1_000));
+    max_age.is_some_and(|limit| {
+        let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+        now_unix_ms.saturating_sub(created_ms) >= limit_ms
+    })
+}
+
+fn unix_now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+fn unix_now_secs() -> u64 {
+    unix_now_ms() / 1_000
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -1104,6 +1133,7 @@ mod tests {
             command: &[OsString::from("mix"), OsString::from("test")],
             resolved_program: None,
             env: vec![],
+            env_patterns: &[],
             scopes: &[],
             ignores: &[],
             extra_files_hash: None,
@@ -1120,6 +1150,7 @@ mod tests {
         output.push(StreamKind::Stderr, b"warn\n");
         let mut entry = CacheEntry::from_run(&tree, 0, Duration::from_millis(41_200), output);
         entry.meta.created_unix_secs = 1_000;
+        entry.meta.created_unix_ms = Some(1_000_500);
 
         let encoded = entry.encode().unwrap();
         let decoded = CacheEntry::decode(&encoded).unwrap();
@@ -1151,6 +1182,15 @@ mod tests {
             "dejatest: cached (tree 3fa2c91, just now, 1.4s, exit 1; rerun with --fresh)"
         );
 
+        for (max_age, now_ms, expected) in [
+            (None, 9_999_000, false),
+            (Some(Duration::from_secs(60)), 1_060_499, false),
+            (Some(Duration::from_secs(60)), 1_060_500, true),
+            (Some(Duration::from_secs(60)), 900_000, false),
+        ] {
+            assert_eq!(is_entry_expired(&entry.meta, max_age, now_ms), expected);
+        }
+
         // LRU pruning keeps recently loaded entry and respects max_bytes.
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let dir =
@@ -1176,6 +1216,25 @@ mod tests {
         assert!(
             store.load(&k_a).is_some(),
             "loading k_a refreshes its LRU mtime"
+        );
+
+        // An expired load_if_fresh must return None without bumping LRU mtime.
+        let kb_mtime_before = fs::metadata(store.entry_path(&k_b))
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert!(
+            store
+                .load_if_fresh(&k_b, Some(Duration::from_secs(1)))
+                .is_none()
+        );
+        assert_eq!(
+            fs::metadata(store.entry_path(&k_b))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            kb_mtime_before,
+            "expired lookup must not refresh LRU mtime"
         );
 
         // Storing k_c should evict k_b (oldest) and retain k_a and k_c.
