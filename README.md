@@ -54,7 +54,7 @@ Flags and subcommands:
 
 ```sh
 dejatest --fresh -- pytest            # force a rerun and replace the cached result
-dejatest --verbose -- pytest          # show key context (cwd, scope, env) and why runs store or skip
+dejatest --verbose -- pytest          # explain misses and show key context (cwd, scope, env)
 dejatest --scope backend -- pytest    # hash only specific paths (repeatable; include shared config/lockfiles)
 dejatest stats                        # hit rate, time saved, and per-command runtimes
 dejatest setup                        # print agent setup instructions

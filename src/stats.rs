@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::cache::{RunOutcome, format_duration};
+use crate::git::sanitize_terminal_text;
 
 const MAX_COMMAND_DISPLAY_CHARS: usize = 256;
 const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
@@ -46,6 +47,12 @@ impl From<RunOutcome> for EventOutcome {
 pub struct RunEvent {
     pub ts_unix_secs: u64,
     pub outcome: EventOutcome,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rel_cwd: String,
+    /// Hex-encoded raw directory bytes when `rel_cwd` is not valid UTF-8 so
+    /// distinct non-UTF-8 Unix directories never collapse under lossy display.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rel_cwd_raw_hex: Option<String>,
     pub command: String,
     pub exit_code: i32,
     pub duration_ms: u64,
@@ -56,16 +63,20 @@ impl RunEvent {
     #[must_use]
     pub fn new(
         outcome: RunOutcome,
+        rel_cwd: &Path,
         command: &[OsString],
         exit_code: i32,
         duration: Duration,
         saved: Duration,
     ) -> Self {
+        let (rel_cwd_display, rel_cwd_raw_hex) = format_rel_cwd(rel_cwd);
         Self {
             ts_unix_secs: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_or(0, |d| d.as_secs()),
             outcome: outcome.into(),
+            rel_cwd: rel_cwd_display,
+            rel_cwd_raw_hex,
             command: format_command_label(command),
             exit_code,
             duration_ms: u64::try_from(duration.as_millis()).unwrap_or(u64::MAX),
@@ -245,6 +256,7 @@ fn read_bounded_tail(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandStats {
+    pub rel_cwd: String,
     pub command: String,
     pub hits: u64,
     pub total: u64,
@@ -258,6 +270,23 @@ impl CommandStats {
     #[must_use]
     pub fn avg_real_ms(&self) -> Option<u64> {
         self.real_total_ms.checked_div(self.real_runs)
+    }
+
+    #[must_use]
+    pub fn display_label(&self, max_chars: usize) -> String {
+        let cmd = sanitize_terminal_text(&self.command);
+        if self.rel_cwd.is_empty() {
+            return truncate_for_table(&cmd, max_chars);
+        }
+        let dir = sanitize_terminal_text(&self.rel_cwd);
+        let full = format!("[{dir}] {cmd}");
+        if full.chars().count() <= max_chars {
+            return full;
+        }
+        // Keep enough room for the command by truncating long directories from the left.
+        let max_dir_chars = (max_chars / 2).saturating_sub(3).max(8);
+        let short_dir = truncate_left(&dir, max_dir_chars);
+        truncate_for_table(&format!("[{short_dir}] {cmd}"), max_chars)
     }
 }
 
@@ -291,13 +320,18 @@ impl StatsSummary {
         let mut uncached = 0u64;
         let mut saved_ms = 0u64;
         let mut spent_ms = 0u64;
-        let mut by_cmd: BTreeMap<String, CommandStats> = BTreeMap::new();
+        let mut by_cmd: BTreeMap<(String, Option<String>, String), CommandStats> = BTreeMap::new();
 
         for ev in events {
             total_runs += 1;
             let entry = by_cmd
-                .entry(ev.command.clone())
+                .entry((
+                    ev.rel_cwd.clone(),
+                    ev.rel_cwd_raw_hex.clone(),
+                    ev.command.clone(),
+                ))
                 .or_insert_with(|| CommandStats {
+                    rel_cwd: ev.rel_cwd.clone(),
                     command: ev.command.clone(),
                     hits: 0,
                     total: 0,
@@ -339,6 +373,7 @@ impl StatsSummary {
         commands.sort_by(|a, b| {
             b.total
                 .cmp(&a.total)
+                .then_with(|| a.rel_cwd.cmp(&b.rel_cwd))
                 .then_with(|| a.command.cmp(&b.command))
         });
 
@@ -398,7 +433,7 @@ impl StatsSummary {
         let shown = self.commands.len().min(MAX_DISPLAY_COMMANDS);
         let cmd_width = self.commands[..shown]
             .iter()
-            .map(|c| truncate_for_table(&c.command, 44).chars().count())
+            .map(|c| c.display_label(44).chars().count())
             .max()
             .unwrap_or(7)
             .max(7);
@@ -415,7 +450,7 @@ impl StatsSummary {
             "Command", "Hits", "Rate", "Saved", "Avg", "Last"
         );
         for cmd in &self.commands[..shown] {
-            let label = truncate_for_table(&cmd.command, 44);
+            let label = cmd.display_label(44);
             let hits_col = format!("{}/{}", cmd.hits, cmd.total);
             let rate_col = format!("{:.1}%", hit_rate_pct(cmd.hits, cmd.total));
             let saved_col = format_duration(Duration::from_millis(cmd.saved_ms));
@@ -437,6 +472,27 @@ impl StatsSummary {
         }
         out
     }
+}
+
+fn format_rel_cwd(rel_cwd: &Path) -> (String, Option<String>) {
+    // Preserve exact relative directory identity for grouping (including raw
+    // non-UTF-8 bytes on Unix); sanitize and truncate only on display.
+    if let Some(s) = rel_cwd.to_str() {
+        return (s.trim_end_matches('/').to_string(), None);
+    }
+    let display = rel_cwd.to_string_lossy().trim_end_matches('/').to_string();
+    let mut raw = rel_cwd.as_os_str().as_encoded_bytes();
+    while let Some(stripped) = raw.strip_suffix(b"/") {
+        raw = stripped;
+    }
+    if raw.is_empty() {
+        return (String::new(), None);
+    }
+    let mut hex = String::with_capacity(raw.len() * 2);
+    for byte in raw {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    (display, Some(hex))
 }
 
 fn format_command_label(command: &[OsString]) -> String {
@@ -477,6 +533,16 @@ fn truncate_for_table(s: &str, max_chars: usize) -> String {
     format!("{prefix}...")
 }
 
+fn truncate_left(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let suffix: String = s.chars().skip(count.saturating_sub(keep)).collect();
+    format!("...{suffix}")
+}
+
 #[allow(clippy::cast_precision_loss)]
 fn hit_rate_pct(hits: u64, total: u64) -> f64 {
     if total == 0 {
@@ -490,10 +556,17 @@ fn hit_rate_pct(hits: u64, total: u64) -> f64 {
 mod tests {
     use super::*;
 
-    fn mk_event(outcome: RunOutcome, args: &[&str], dur_ms: u64, saved_ms: u64) -> RunEvent {
+    fn mk_event(
+        outcome: RunOutcome,
+        rel_cwd: &str,
+        args: &[&str],
+        dur_ms: u64,
+        saved_ms: u64,
+    ) -> RunEvent {
         let cmd: Vec<OsString> = args.iter().map(OsString::from).collect();
         RunEvent::new(
             outcome,
+            Path::new(rel_cwd),
             &cmd,
             0,
             Duration::from_millis(dur_ms),
@@ -513,47 +586,65 @@ mod tests {
         let log = EventLog::with_max_bytes(dir.clone(), 1024 * 1024);
 
         let events = [
-            mk_event(RunOutcome::MissStored, &["mix", "test"], 10_000, 0),
-            mk_event(RunOutcome::Hit, &["mix", "test"], 0, 10_000),
-            mk_event(RunOutcome::DirtyTree, &["mix", "test"], 20_000, 0),
-            mk_event(RunOutcome::Failed, &["mix", "test"], 100, 0),
-            mk_event(RunOutcome::Interrupted, &["mix", "test"], 200, 0),
-            mk_event(RunOutcome::MissStored, &["echo", "a b\x1b[31m"], 2_000, 0),
-            mk_event(RunOutcome::MissStored, &["echo", "a", "b"], 2_000, 0),
+            mk_event(RunOutcome::MissStored, "", &["mix", "test"], 10_000, 0),
+            mk_event(RunOutcome::Hit, "", &["mix", "test"], 0, 10_000),
+            mk_event(RunOutcome::DirtyTree, "", &["mix", "test"], 20_000, 0),
+            mk_event(RunOutcome::Failed, "", &["mix", "test"], 100, 0),
+            mk_event(RunOutcome::Interrupted, "", &["mix", "test"], 200, 0),
+            mk_event(
+                RunOutcome::MissStored,
+                "plugins/bundled/",
+                &["mix", "test"],
+                3_000,
+                0,
+            ),
+            mk_event(
+                RunOutcome::MissStored,
+                "",
+                &["echo", "a b\x1b[31m"],
+                2_000,
+                0,
+            ),
+            mk_event(RunOutcome::MissStored, "", &["echo", "a", "b"], 2_000, 0),
         ];
-        for ev in &events[..5] {
+        for ev in &events[..6] {
             log.append(ev).unwrap();
         }
-        // Inject invalid UTF-8 and a torn trailing line (no newline); next append must recover.
+        // Inject invalid UTF-8, a legacy event without `rel_cwd`, and a torn trailing line.
         let mut raw = OpenOptions::new()
             .append(true)
             .open(log.log_path())
             .unwrap();
-        raw.write_all(b"\xc3\n{partial-torn-line").unwrap();
+        raw.write_all(
+            b"\xc3\n{\"ts_unix_secs\":1,\"outcome\":\"miss\",\"command\":\"legacy-cmd\",\"exit_code\":0,\"duration_ms\":500,\"saved_ms\":0}\n{partial-torn-line",
+        )
+        .unwrap();
         drop(raw);
-        for ev in &events[5..] {
+        for ev in &events[6..] {
             log.append(ev).unwrap();
         }
 
         let loaded = log.read_all().unwrap();
         assert_eq!(
             loaded.len(),
-            7,
-            "corrupt lines skipped without losing next event"
+            9,
+            "corrupt lines skipped without losing legacy or next event"
         );
 
         let summary = StatsSummary::from_events(&loaded);
         assert_eq!(
             summary.commands.len(),
-            3,
-            "distinct arg boundaries must not merge"
+            5,
+            "distinct directories, legacy events, and arg boundaries must not merge"
         );
         assert!(!summary.commands.iter().any(|c| c.command.contains('\x1b')));
+
+        assert_dir_grouping_and_left_truncation();
 
         let mix = summary
             .commands
             .iter()
-            .find(|c| c.command == "mix test")
+            .find(|c| c.rel_cwd.is_empty() && c.command == "mix test")
             .unwrap();
         assert_eq!(
             mix.avg_real_ms(),
@@ -567,14 +658,19 @@ mod tests {
         );
 
         let rendered = summary.render();
-        assert!(rendered.contains("7 (1 hits, 6 misses"), "{rendered}");
+        assert!(rendered.contains("9 (1 hits, 8 misses"), "{rendered}");
+        assert!(rendered.contains("legacy-cmd"), "{rendered}");
         assert!(
             rendered.contains("1 failed, 1 dirty, 1 interrupted"),
             "{rendered}"
         );
+        assert!(
+            rendered.contains("[plugins/bundled] mix test"),
+            "subdir runs must display directory prefix: {rendered}"
+        );
 
         // Trimming drops oldest lines, keeps the newest event, and stays within max_bytes.
-        let newest = mk_event(RunOutcome::FreshStored, &["newest-cmd"], 1_000, 0);
+        let newest = mk_event(RunOutcome::FreshStored, "", &["newest-cmd"], 1_000, 0);
         let tight = EventLog::with_max_bytes(dir.clone(), 450);
         tight.append(&newest).unwrap();
         let after_trim = tight.read_all().unwrap();
@@ -585,5 +681,64 @@ mod tests {
         assert!(fs::metadata(tight.log_path()).unwrap().len() <= 450);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_dir_grouping_and_left_truncation() {
+        let dir_events = [
+            mk_event(RunOutcome::MissStored, "a b", &["pytest"], 100, 0),
+            mk_event(RunOutcome::MissStored, "a\tb", &["pytest"], 100, 0),
+            mk_event(
+                RunOutcome::MissStored,
+                "packages/frontend/applications/dashboard/tests",
+                &["echo", "alpha"],
+                100,
+                0,
+            ),
+            mk_event(
+                RunOutcome::MissStored,
+                "packages/frontend/applications/dashboard/tests",
+                &["echo", "beta"],
+                100,
+                0,
+            ),
+        ];
+        let dir_summary = StatsSummary::from_events(&dir_events);
+        assert_eq!(
+            dir_summary.commands.len(),
+            4,
+            "distinct raw rel_cwd paths must not collapse"
+        );
+        let dir_rendered = dir_summary.render();
+        assert!(
+            dir_rendered.contains("echo alpha") && dir_rendered.contains("echo beta"),
+            "long dir must left-truncate to keep command visible: {dir_rendered}"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::ffi::OsStr;
+            use std::os::unix::ffi::OsStrExt;
+            let e1 = RunEvent::new(
+                RunOutcome::MissStored,
+                Path::new(OsStr::from_bytes(b"a\xff/")),
+                &[OsString::from("true")],
+                0,
+                Duration::from_millis(10),
+                Duration::ZERO,
+            );
+            let e2 = RunEvent::new(
+                RunOutcome::MissStored,
+                Path::new(OsStr::from_bytes(b"a\xfe/")),
+                &[OsString::from("true")],
+                0,
+                Duration::from_millis(10),
+                Duration::ZERO,
+            );
+            assert_eq!(
+                StatsSummary::from_events(&[e1, e2]).commands.len(),
+                2,
+                "distinct non-UTF-8 directories must not collapse"
+            );
+        }
     }
 }

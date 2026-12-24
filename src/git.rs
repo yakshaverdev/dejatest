@@ -5,6 +5,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -467,9 +468,20 @@ impl GitRepo {
         after: &TreeHash,
         limit: usize,
     ) -> Result<TreeDiffSummary, GitError> {
+        let use_no_lazy_fetch = git_supports_no_lazy_fetch();
+        if !use_no_lazy_fetch && self.has_promisor_remote() {
+            return Err(GitError::CommandFailed {
+                command: "git diff-tree",
+                stderr: "skipping diff-tree on partial clone without --no-lazy-fetch".into(),
+            });
+        }
+
         let mut cmd = Command::new("git");
         for var in GIT_REPO_ENV_VARS.iter().chain(GIT_PATHSPEC_ENV_VARS) {
             cmd.env_remove(var);
+        }
+        if use_no_lazy_fetch {
+            cmd.arg("--no-lazy-fetch");
         }
         let mut child = cmd
             .args([
@@ -483,6 +495,7 @@ impl GitRepo {
             .current_dir(&self.work_tree)
             .env("LC_ALL", "C")
             .env("GIT_DIR", &self.git_dir)
+            .env("GIT_NO_LAZY_FETCH", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -659,6 +672,26 @@ impl GitRepo {
         Ok(out.stdout.trim_ascii() == b"true")
     }
 
+    fn has_promisor_remote(&self) -> bool {
+        let mut cmd = Command::new("git");
+        for var in GIT_REPO_ENV_VARS {
+            cmd.env_remove(var);
+        }
+        cmd.args([
+            "config",
+            "--get-regexp",
+            r"^(extensions\.partialclone|remote\..*\.(promisor|partialclonefilter))$",
+        ])
+        .current_dir(&self.work_tree)
+        .env("LC_ALL", "C")
+        .env("GIT_DIR", &self.git_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    }
+
     fn clear_hidden_index_flags(
         &self,
         temp_index: &Path,
@@ -755,6 +788,20 @@ impl GitRepo {
         .env("GIT_INDEX_FILE", temp_index);
         cmd
     }
+}
+
+fn git_supports_no_lazy_fetch() -> bool {
+    static SUPPORTS: OnceLock<bool> = OnceLock::new();
+    *SUPPORTS.get_or_init(|| {
+        Command::new("git")
+            .args(["--no-lazy-fetch", "--version"])
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
 }
 
 fn pathspec_with_prefix(prefix: &str, rel: &Path) -> OsString {

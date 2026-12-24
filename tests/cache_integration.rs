@@ -118,6 +118,12 @@ fn spawn_dejatest_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]
     for var in dejatest::key::DEFAULT_ENV_VARS {
         cmd.env_remove(var);
     }
+    for (k, _) in std::env::vars_os() {
+        let s = k.to_string_lossy();
+        if s.starts_with("DATASETS_") || s == "LOCAL_ONLY_VAR" || s == "DB_URL" {
+            cmd.env_remove(k);
+        }
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -901,6 +907,123 @@ fn assert_negated_ignore_missing_files_and_external_binary(
     let e3 = run_dejatest(wt, &["--", ext_str]);
     assert_eq!(String::from_utf8_lossy(&e3.stdout), "ext-v2\n");
     assert!(!String::from_utf8_lossy(&e3.stderr).contains("dejatest: cached"));
+
+    assert_miss_explanations_and_cwd_stats(wt, local_cfg);
+}
+
+fn assert_miss_explanations_and_cwd_stats(wt: &Path, local_cfg: &Path) {
+    fs::write(local_cfg, "env = [\"DATASETS_*\"]\n").unwrap();
+
+    // First run explains `no recorded pass for this command` and shows pattern count when no env vars match.
+    let cmd = ["sh", "-c", "cat app.txt"];
+    let r1 = run_dejatest(wt, &["--verbose", "--", cmd[0], cmd[1], cmd[2]]);
+    let err1 = String::from_utf8_lossy(&r1.stderr);
+    assert!(
+        err1.contains("dejatest: miss (no recorded pass for this command)")
+            && err1.contains("env none (1 pattern, 0 matches)"),
+        "stderr={err1:?}"
+    );
+
+    // Tree change names the modified file in `--verbose`.
+    fs::write(wt.join("app.txt"), "miss-v2\n").unwrap();
+    let r2 = run_dejatest(wt, &["--verbose", "--", cmd[0], cmd[1], cmd[2]]);
+    let err2 = String::from_utf8_lossy(&r2.stderr);
+    assert!(
+        err2.contains("dejatest: miss (tree changed: app.txt)"),
+        "stderr={err2:?}"
+    );
+
+    // Env change names the variable without leaking its value.
+    let r3 = run_dejatest_with_env(
+        wt,
+        &["--verbose", "--", cmd[0], cmd[1], cmd[2]],
+        &[("DATASETS_SECRET", "top-secret-val")],
+    );
+    let err3 = String::from_utf8_lossy(&r3.stderr);
+    assert!(
+        err3.contains("dejatest: miss (env changed: DATASETS_SECRET)")
+            && !err3.contains("top-secret-val"),
+        "stderr={err3:?}"
+    );
+
+    // `--fresh` reports forced rerun.
+    let r4 = run_dejatest(wt, &["--fresh", "--verbose", "--", cmd[0], cmd[1], cmd[2]]);
+    assert!(
+        String::from_utf8_lossy(&r4.stderr).contains("dejatest: miss (forced fresh run)"),
+        "stderr={}",
+        String::from_utf8_lossy(&r4.stderr)
+    );
+
+    // Toggling `--scope` on an in-repo script reports `scope changed` without false `executable changed`.
+    let scope_miss = run_dejatest(wt, &["--verbose", "--", "./run.sh"]);
+    assert_eq!(scope_miss.status.code(), Some(0));
+    let scope_on = run_dejatest(wt, &["--verbose", "--scope", "backend", "--", "./run.sh"]);
+    let scope_on_err = String::from_utf8_lossy(&scope_on.stderr);
+    assert!(
+        scope_on_err.contains("dejatest: miss (scope changed)")
+            && !scope_on_err.contains("executable changed"),
+        "stderr={scope_on_err:?}"
+    );
+
+    // Changing ignore rules and gitignored configured extra files report their respective reasons.
+    fs::write(local_cfg, "ignore = [\"docs/\"]\nfiles = [\".env\"]\n").unwrap();
+    fs::write(wt.join(".env"), "A=1\n").unwrap();
+    let ig_miss = run_dejatest(wt, &["--verbose", "--", cmd[0], cmd[1], cmd[2]]);
+    let ig_err = String::from_utf8_lossy(&ig_miss.stderr);
+    assert!(
+        ig_err.contains("ignore rules changed") && ig_err.contains("configured files changed"),
+        "stderr={ig_err:?}"
+    );
+    fs::write(wt.join(".env"), "A=2\n").unwrap();
+    let file_miss = run_dejatest(wt, &["--verbose", "--", cmd[0], cmd[1], cmd[2]]);
+    assert!(
+        String::from_utf8_lossy(&file_miss.stderr)
+            .contains("dejatest: miss (configured files changed)"),
+        "stderr={}",
+        String::from_utf8_lossy(&file_miss.stderr)
+    );
+
+    // Expired entry reports expiry duration vs limit.
+    fs::write(local_cfg, "max_age = \"1s\"\n").unwrap();
+    let exp_cmd = ["sh", "-c", "echo exp-miss"];
+    assert_eq!(
+        run_dejatest(wt, &["--", exp_cmd[0], exp_cmd[1], exp_cmd[2]])
+            .status
+            .code(),
+        Some(0)
+    );
+    std::thread::sleep(Duration::from_millis(1_050));
+    let r5 = run_dejatest(wt, &["--verbose", "--", exp_cmd[0], exp_cmd[1], exp_cmd[2]]);
+    let err5 = String::from_utf8_lossy(&r5.stderr);
+    assert!(
+        err5.contains("dejatest: miss (expired:") && err5.contains(">= 1.0s)"),
+        "stderr={err5:?}"
+    );
+
+    // Running the same command in a subdirectory records a separate `[dir]` row in `stats`.
+    let sub = wt.join("subpkg");
+    fs::create_dir_all(&sub).unwrap();
+    let sub_cmd = ["sh", "-c", "echo same-cmd"];
+    for _ in 0..3 {
+        assert_eq!(
+            run_dejatest(wt, &["--", sub_cmd[0], sub_cmd[1], sub_cmd[2]])
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_dejatest(&sub, &["--", sub_cmd[0], sub_cmd[1], sub_cmd[2]])
+                .status
+                .code(),
+            Some(0)
+        );
+    }
+    let stats_out = String::from_utf8_lossy(&run_dejatest(wt, &["stats"]).stdout).into_owned();
+    assert!(
+        stats_out.contains("[subpkg] sh -c 'echo same-cmd'")
+            && stats_out.contains("\nsh -c 'echo same-cmd' "),
+        "stats must separate root and subdir runs: {stats_out}"
+    );
 }
 
 fn assert_local_config_dirty_and_verbose_context(wt: &Path, local_cfg: &Path) {

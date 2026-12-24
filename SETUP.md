@@ -2,12 +2,14 @@
 
 Follow these steps to configure `dejatest` in this repository.
 
-## 1. Ask local-only vs shared repo
+## 1. Check for an existing setup (or ask local-only vs shared)
 
-Before editing any files, ask the user which setup they want:
+First check whether `.dejatest.toml`, `<git-common-dir>/dejatest/config.toml`, or existing agent instructions already configure `dejatest`:
 
-- **Local-only** — touches zero tracked files (best for shared team or open-source repos where only you use `dejatest`).
-- **Shared repo** — commits `.dejatest.toml` and wraps the repo's test entrypoints for everyone.
+- **Already configured** — audit and update the existing setup (skip re-asking local-only vs shared unless the user wants to switch modes).
+- **First-time setup** — before editing any files, ask the user which setup they want:
+  - **Local-only** — touches zero tracked files (best for shared team or open-source repos where only you use `dejatest`).
+  - **Shared repo** — commits `.dejatest.toml` and wraps the repo's test entrypoints for everyone.
 
 ## 2. Inspect the repository
 

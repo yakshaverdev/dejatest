@@ -1,3 +1,4 @@
+use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
@@ -26,6 +27,7 @@ use crate::stats::{EventLog, RunEvent};
 const ENTRY_MAGIC: &[u8; 4] = b"DJT1";
 const HEADER_PREFIX_LEN: usize = 8; // 4-byte magic + 4-byte metadata length
 const MAX_META_BYTES: usize = 64 * 1024;
+const MAX_LAST_PASS_BYTES: u64 = 64 * 1024;
 const MAX_ENTRY_BYTES: u64 =
     (DEFAULT_MAX_CAPTURE_BYTES + MAX_META_BYTES + HEADER_PREFIX_LEN) as u64;
 const DEFAULT_MAX_ENTRIES: usize = 500;
@@ -127,6 +129,32 @@ impl CacheEntry {
         let output = OutputLog::from_framed_bytes(payload.to_vec())?;
         Ok(Self { meta, output })
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct LastPassRecord {
+    tree_hash: String,
+    /// Per-record random salt mixed into `env_hashes` and `raw_env_digest`.
+    env_salt: String,
+    /// Salted SHA-256 digests of set env values keyed by sanitized var name
+    /// (omitted when the map would exceed `MAX_LAST_PASS_BYTES`).
+    #[serde(default)]
+    env_hashes: BTreeMap<String, String>,
+    #[serde(default)]
+    env_hashes_omitted: bool,
+    raw_env_digest: String,
+    env_patterns_digest: String,
+    scopes_digest: String,
+    ignores_digest: String,
+    extra_files_hash: Option<String>,
+    program_identity_hash: String,
+    program_content_hash: Option<String>,
+}
+
+enum LoadOutcome {
+    Hit(CacheEntry),
+    Expired { age_ms: u64, limit: Duration },
+    Miss,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,8 +277,16 @@ impl CacheStore {
         self.root.join("tmp")
     }
 
+    fn last_dir(&self) -> PathBuf {
+        self.root.join("last")
+    }
+
     fn entry_path(&self, key: &CacheKey) -> PathBuf {
         self.entries_dir().join(format!("{}.bin", key.as_str()))
+    }
+
+    fn last_path(&self, id: &str) -> PathBuf {
+        self.last_dir().join(format!("{id}.json"))
     }
 
     /// Fixed 256-stripe lock path (`stripe-00.lock`..`stripe-ff.lock`) so lock
@@ -269,22 +305,96 @@ impl CacheStore {
     /// younger than `max_age` (when set). Expired entries do not bump LRU mtime.
     #[must_use]
     pub fn load_if_fresh(&self, key: &CacheKey, max_age: Option<Duration>) -> Option<CacheEntry> {
-        let path = self.entry_path(key);
-        let meta = fs::metadata(&path).ok()?;
-        if meta.len() > MAX_ENTRY_BYTES {
-            return None;
+        match self.load_with_status(key, max_age) {
+            LoadOutcome::Hit(entry) => Some(entry),
+            LoadOutcome::Expired { .. } | LoadOutcome::Miss => None,
         }
-        let bytes = fs::read(&path).ok()?;
-        let entry = CacheEntry::decode(&bytes).ok()?;
-        if entry.meta.exit_code != 0 || is_entry_expired(&entry.meta, max_age, unix_now_ms()) {
-            return None;
+    }
+
+    fn load_with_status(&self, key: &CacheKey, max_age: Option<Duration>) -> LoadOutcome {
+        let path = self.entry_path(key);
+        let Ok(meta) = fs::metadata(&path) else {
+            return LoadOutcome::Miss;
+        };
+        if meta.len() > MAX_ENTRY_BYTES {
+            return LoadOutcome::Miss;
+        }
+        let Ok(bytes) = fs::read(&path) else {
+            return LoadOutcome::Miss;
+        };
+        let Ok(entry) = CacheEntry::decode(&bytes) else {
+            return LoadOutcome::Miss;
+        };
+        if entry.meta.exit_code != 0 {
+            return LoadOutcome::Miss;
+        }
+        let now_ms = unix_now_ms();
+        if is_entry_expired(&entry.meta, max_age, now_ms) {
+            let created_ms = entry
+                .meta
+                .created_unix_ms
+                .unwrap_or_else(|| entry.meta.created_unix_secs.saturating_mul(1_000));
+            return LoadOutcome::Expired {
+                age_ms: now_ms.saturating_sub(created_ms),
+                limit: max_age.expect("expired implies max_age"),
+            };
         }
         // Best-effort touch so eviction behaves as LRU rather than FIFO.
         let _ = OpenOptions::new()
             .write(true)
             .open(&path)
             .and_then(|f| f.set_modified(SystemTime::now()));
-        Some(entry)
+        LoadOutcome::Hit(entry)
+    }
+
+    fn load_last_pass(&self, id: &str) -> Option<LastPassRecord> {
+        let path = self.last_path(id);
+        let meta = fs::metadata(&path).ok()?;
+        if meta.len() > MAX_LAST_PASS_BYTES {
+            return None;
+        }
+        let bytes = fs::read(&path).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    fn write_last_pass_tmp(&self, record: &LastPassRecord) -> Result<TempFileGuard, CacheError> {
+        let last_dir = self.last_dir();
+        let tmp_dir = self.tmp_dir();
+        fs::create_dir_all(&last_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache last-pass directory",
+            source,
+        })?;
+        fs::create_dir_all(&tmp_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache tmp directory",
+            source,
+        })?;
+        let mut encoded = serde_json::to_vec(record).map_err(|err| CacheError::Io {
+            context: "failed to encode last-pass record",
+            source: io::Error::new(io::ErrorKind::InvalidData, err),
+        })?;
+        if u64::try_from(encoded.len()).unwrap_or(u64::MAX) > MAX_LAST_PASS_BYTES {
+            let mut reduced = record.clone();
+            reduced.env_hashes.clear();
+            reduced.env_hashes_omitted = true;
+            encoded = serde_json::to_vec(&reduced).map_err(|err| CacheError::Io {
+                context: "failed to encode reduced last-pass record",
+                source: io::Error::new(io::ErrorKind::InvalidData, err),
+            })?;
+        }
+        let (tmp_path, mut tmp_file) = create_unique_tmp_file_mode(&tmp_dir, true)?;
+        let guard = TempFileGuard::new(tmp_path);
+        tmp_file
+            .write_all(&encoded)
+            .map_err(|source| CacheError::Io {
+                context: "failed to write temporary last-pass record",
+                source,
+            })?;
+        tmp_file.flush().map_err(|source| CacheError::Io {
+            context: "failed to flush temporary last-pass record",
+            source,
+        })?;
+        drop(tmp_file);
+        Ok(guard)
     }
 
     pub fn remove(&self, key: &CacheKey) -> io::Result<()> {
@@ -296,6 +406,25 @@ impl CacheStore {
     }
 
     pub fn store(&self, key: &CacheKey, entry: &CacheEntry) -> Result<(), CacheError> {
+        self.store_inner(key, entry, None)
+    }
+
+    fn store_with_last_pass(
+        &self,
+        key: &CacheKey,
+        entry: &CacheEntry,
+        last_id: &str,
+        record: &LastPassRecord,
+    ) -> Result<(), CacheError> {
+        self.store_inner(key, entry, Some((last_id, record)))
+    }
+
+    fn store_inner(
+        &self,
+        key: &CacheKey,
+        entry: &CacheEntry,
+        last_pass: Option<(&str, &LastPassRecord)>,
+    ) -> Result<(), CacheError> {
         let entries_dir = self.entries_dir();
         let tmp_dir = self.tmp_dir();
         fs::create_dir_all(&entries_dir).map_err(|source| CacheError::Io {
@@ -312,7 +441,7 @@ impl CacheStore {
             source,
         })?;
 
-        let (tmp_path, mut tmp_file) = create_unique_tmp_file(&tmp_dir)?;
+        let (tmp_path, mut tmp_file) = create_unique_tmp_file_mode(&tmp_dir, false)?;
         let mut guard = TempFileGuard::new(tmp_path.clone());
         tmp_file
             .write_all(&encoded)
@@ -333,7 +462,12 @@ impl CacheStore {
         })?;
         guard.disarm();
 
-        let _ = self.prune(&dest);
+        let pending_last = last_pass.and_then(|(id, rec)| {
+            self.write_last_pass_tmp(rec)
+                .ok()
+                .map(|tmp_guard| (self.last_path(id), tmp_guard))
+        });
+        let _ = self.prune(&dest, pending_last);
         Ok(())
     }
 
@@ -386,7 +520,11 @@ impl CacheStore {
         }
     }
 
-    fn prune(&self, keep_path: &Path) -> io::Result<()> {
+    fn prune(
+        &self,
+        keep_path: &Path,
+        pending_last: Option<(PathBuf, TempFileGuard)>,
+    ) -> io::Result<()> {
         fs::create_dir_all(self.locks_dir())?;
         let prune_lock = OpenOptions::new()
             .create(true)
@@ -395,11 +533,27 @@ impl CacheStore {
             .truncate(false)
             .open(self.locks_dir().join("prune.lock"))?;
 
-        // Serialize pruning across processes; pruning is brief (metadata scan),
-        // so blocking avoids skipped prunes under concurrent stores or forks.
+        // Serialize pruning and last-pass publication across processes so `last/`
+        // strictly stays within `max_entries` even during crashes or contention.
         prune_lock.lock()?;
 
         self.sweep_stale_tmp_files();
+        if let Some((last_dest, mut tmp_guard)) = pending_last {
+            if self.max_entries > 0 {
+                let target_before_insert = if last_dest.exists() {
+                    self.max_entries
+                } else {
+                    self.max_entries.saturating_sub(1)
+                };
+                if self.prune_last_dir(Some(&last_dest), target_before_insert)
+                    && fs::rename(&tmp_guard.path, &last_dest).is_ok()
+                {
+                    tmp_guard.disarm();
+                }
+            }
+        } else {
+            let _ = self.prune_last_dir(None, self.max_entries);
+        }
 
         let mut items: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total_bytes: u64 = 0;
@@ -451,6 +605,47 @@ impl CacheStore {
         Ok(())
     }
 
+    fn prune_last_dir(&self, keep_last_path: Option<&Path>, max_allowed: usize) -> bool {
+        let Ok(entries) = fs::read_dir(self.last_dir()) else {
+            return false;
+        };
+        let mut items: Vec<(PathBuf, SystemTime)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            items.push((path, meta.modified().unwrap_or(UNIX_EPOCH)));
+        }
+        if items.len() <= max_allowed {
+            return true;
+        }
+        items.sort_by_key(|(_, mtime)| *mtime);
+        let mut remaining = items.len();
+        for (path, observed_mtime) in items {
+            if remaining <= max_allowed {
+                break;
+            }
+            if keep_last_path.is_some_and(|keep| keep == path) {
+                continue;
+            }
+            if let Ok(cur_meta) = fs::metadata(&path)
+                && cur_meta.modified().unwrap_or(UNIX_EPOCH) > observed_mtime
+            {
+                continue;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => remaining = remaining.saturating_sub(1),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    remaining = remaining.saturating_sub(1);
+                }
+                Err(_) => {}
+            }
+        }
+        remaining <= max_allowed
+    }
+
     fn sweep_stale_tmp_files(&self) {
         let Ok(entries) = fs::read_dir(self.tmp_dir()) else {
             return;
@@ -479,7 +674,7 @@ pub const DISABLE_ENV_VAR: &str = "DEJATEST_DISABLE";
 pub const VERBOSE_ENV_VAR: &str = "DEJATEST_VERBOSE";
 
 const MAX_DIRTY_PATHS_DISPLAYED: usize = 5;
-const MAX_VERBOSE_ENV_DISPLAYED: usize = 8;
+const MAX_VERBOSE_ENV_DISPLAYED: usize = 32;
 const MAX_PLAIN_ENV_VALUE_CHARS: usize = 32;
 
 /// Built-in non-secret test environment variables whose values can be printed
@@ -517,6 +712,9 @@ struct RunSnapshot {
     config_digests: ConfigDigests,
     extra_files_hash: Option<String>,
     scopes: Vec<PathBuf>,
+    env_snapshot: Vec<(OsString, Option<OsString>)>,
+    resolved_program: Option<ProgramIdentity>,
+    program_content_hash: Option<String>,
     key_context: String,
     key: CacheKey,
 }
@@ -563,25 +761,35 @@ pub fn execute_cached(
     let event_log = EventLog::for_common_dir(&repo.common_dir);
     let compute_state = || compute_run_snapshot(&repo, command, cwd, &options.scopes, verbose);
 
-    let (mut lock, snapshot) = match prepare_locked_run(&store, fresh, &compute_state) {
+    let (mut lock, snapshot, expired) = match prepare_locked_run(&store, fresh, &compute_state) {
         LockStep::Hit { entry, key_context } => {
             let ctx = verbose.then_some(key_context.as_str());
-            return replay_and_log(&event_log, command, &entry, ctx);
+            return replay_and_log(&event_log, &repo.rel_cwd, command, &entry, ctx);
         }
         LockStep::Uncached {
             reason,
             verbose_only,
         } => {
             let shown = reason.as_deref().filter(|_| !verbose_only || verbose);
-            return run_uncached_logged(&event_log, command, cwd, shown);
+            return run_uncached_logged(&event_log, &repo.rel_cwd, command, cwd, shown);
         }
-        LockStep::Run { lock, snapshot } => (lock, snapshot),
+        LockStep::Run {
+            lock,
+            snapshot,
+            expired,
+        } => (lock, snapshot, expired),
     };
+
+    if verbose {
+        let reason = describe_miss_reason(&repo, &store, command, &snapshot, fresh, expired);
+        let _ = writeln!(io::stderr(), "dejatest: miss ({reason})");
+    }
 
     let res = run_command(command, cwd)?;
     let outcome = finalize_run_storage(
         &repo,
         &store,
+        command,
         &snapshot,
         &compute_state,
         fresh,
@@ -604,7 +812,7 @@ pub fn execute_cached(
         duration: res.duration,
         saved: Duration::ZERO,
     };
-    record_event(&event_log, command, &report);
+    record_event(&event_log, &repo.rel_cwd, command, &report);
     Ok(report)
 }
 
@@ -625,7 +833,13 @@ fn compute_run_snapshot(
         hash_extra_files(&repo.work_tree, &loaded.config.files).map_err(|e| e.to_string())?;
     let env_snapshot = collect_env(&loaded.config.env);
     let key_context = if verbose {
-        format_key_context(&repo.rel_cwd, &scopes, &env_snapshot, &extra_files.missing)
+        format_key_context(
+            &repo.rel_cwd,
+            &scopes,
+            &env_snapshot,
+            &loaded.config.env,
+            &extra_files.missing,
+        )
     } else {
         String::new()
     };
@@ -647,7 +861,7 @@ fn compute_run_snapshot(
         rel_cwd: &repo.rel_cwd,
         command,
         resolved_program: resolved_program.as_ref(),
-        env: env_snapshot,
+        env: env_snapshot.clone(),
         env_patterns: &env_patterns,
         scopes: &scopes,
         ignores: &loaded.config.ignore,
@@ -660,6 +874,9 @@ fn compute_run_snapshot(
         config_digests: loaded.digests,
         extra_files_hash: extra_files.digest,
         scopes,
+        env_snapshot,
+        resolved_program,
+        program_content_hash,
         key_context,
         key,
     })
@@ -676,7 +893,8 @@ enum LockStep {
     },
     Run {
         lock: File,
-        snapshot: RunSnapshot,
+        snapshot: Box<RunSnapshot>,
+        expired: Option<(u64, Duration)>,
     },
 }
 
@@ -731,7 +949,10 @@ fn prepare_locked_run(
 
     for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
         // Fast path: serve existing entry without touching the lock.
-        if !fresh && let Some(entry) = store.load_if_fresh(&snapshot.key, snapshot.config.max_age) {
+        if !fresh
+            && let LoadOutcome::Hit(entry) =
+                store.load_with_status(&snapshot.key, snapshot.config.max_age)
+        {
             return LockStep::Hit {
                 entry,
                 key_context: snapshot.key_context,
@@ -778,13 +999,21 @@ fn prepare_locked_run(
         }
 
         // Re-check after acquiring the lock: another agent may have just stored it.
-        if !fresh && let Some(entry) = store.load_if_fresh(&snapshot.key, snapshot.config.max_age) {
-            drop(lock);
-            return LockStep::Hit {
-                entry,
-                key_context: snapshot.key_context,
-            };
-        }
+        let expired = if fresh {
+            None
+        } else {
+            match store.load_with_status(&snapshot.key, snapshot.config.max_age) {
+                LoadOutcome::Hit(entry) => {
+                    drop(lock);
+                    return LockStep::Hit {
+                        entry,
+                        key_context: snapshot.key_context,
+                    };
+                }
+                LoadOutcome::Expired { age_ms, limit } => Some((age_ms, limit)),
+                LoadOutcome::Miss => None,
+            }
+        };
 
         // If the previous holder of this exact key marked it uncacheable
         // (failed, dirty tree, or truncated output), drop the lock and run
@@ -806,7 +1035,11 @@ fn prepare_locked_run(
             };
         }
 
-        return LockStep::Run { lock, snapshot };
+        return LockStep::Run {
+            lock,
+            snapshot: Box::new(snapshot),
+            expired,
+        };
     }
 
     LockStep::Uncached {
@@ -822,6 +1055,7 @@ pub fn env_flag_enabled(name: &str) -> bool {
 
 fn run_uncached_logged(
     log: &EventLog,
+    rel_cwd: &Path,
     command: &[OsString],
     cwd: &Path,
     reason: Option<&str>,
@@ -830,24 +1064,26 @@ fn run_uncached_logged(
     if report.outcome == RunOutcome::Uncached && report.exit_code != 0 {
         report.outcome = RunOutcome::Failed;
     }
-    record_event(log, command, &report);
+    record_event(log, rel_cwd, command, &report);
     Ok(report)
 }
 
 fn replay_and_log(
     log: &EventLog,
+    rel_cwd: &Path,
     command: &[OsString],
     entry: &CacheEntry,
     verbose_context: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
     let report = replay_hit(entry, verbose_context)?;
-    record_event(log, command, &report);
+    record_event(log, rel_cwd, command, &report);
     Ok(report)
 }
 
-fn record_event(log: &EventLog, command: &[OsString], report: &CachedRunReport) {
+fn record_event(log: &EventLog, rel_cwd: &Path, command: &[OsString], report: &CachedRunReport) {
     let event = RunEvent::new(
         report.outcome,
+        rel_cwd,
         command,
         report.exit_code,
         report.duration,
@@ -890,6 +1126,7 @@ fn invalidate_stale_entry(store: &CacheStore, key: &CacheKey) {
 fn finalize_run_storage(
     repo: &GitRepo,
     store: &CacheStore,
+    command: &[OsString],
     snapshot: &RunSnapshot,
     compute_state: &impl Fn() -> Result<RunSnapshot, String>,
     fresh: bool,
@@ -943,7 +1180,10 @@ fn finalize_run_storage(
 
     if unchanged {
         let entry = CacheEntry::from_run(&snapshot.tree, exit_code, duration, output);
-        match store.store(&snapshot.key, &entry) {
+        let last_id = compute_last_pass_id(&repo.rel_cwd, command);
+        let salt = generate_record_salt();
+        let last_record = build_last_pass_record(snapshot, &salt);
+        match store.store_with_last_pass(&snapshot.key, &entry, &last_id, &last_record) {
             Ok(()) => {
                 if verbose {
                     let dur = format_duration(duration);
@@ -1108,6 +1348,7 @@ pub fn format_key_context(
     rel_cwd: &Path,
     scopes: &[PathBuf],
     env: &[(OsString, Option<OsString>)],
+    configured_env: &[String],
     missing_files: &[PathBuf],
 ) -> String {
     let mut parts: Vec<String> = Vec::new();
@@ -1160,7 +1401,17 @@ pub fn format_key_context(
         }
     }
     if set_env.is_empty() {
-        parts.push("env none".to_string());
+        let pat_count = configured_env.iter().filter(|s| s.contains('*')).count();
+        let exact_count = configured_env.len().saturating_sub(pat_count);
+        let label = match (exact_count, pat_count) {
+            (0, 0) => "env none".to_string(),
+            (e, 0) => format!("env none ({e} configured, 0 set)"),
+            (0, 1) => "env none (1 pattern, 0 matches)".to_string(),
+            (0, p) => format!("env none ({p} patterns, 0 matches)"),
+            (e, 1) => format!("env none ({e} configured, 1 pattern, 0 matches)"),
+            (e, p) => format!("env none ({e} configured, {p} patterns, 0 matches)"),
+        };
+        parts.push(label);
     } else {
         let mut env_text = format!("env {}", set_env.join(" "));
         if extra_env > 0 {
@@ -1187,6 +1438,243 @@ pub fn format_key_context(
     }
 
     parts.join(", ")
+}
+
+fn compute_last_pass_id(rel_cwd: &Path, command: &[OsString]) -> String {
+    let mut hasher = Sha256::new();
+    update_hash_bytes(&mut hasher, b"dejatest-last-v1");
+    update_hash_bytes(&mut hasher, rel_cwd.as_os_str().as_encoded_bytes());
+    let cmd_len = u64::try_from(command.len()).expect("len fits in u64");
+    hasher.update(cmd_len.to_le_bytes());
+    for arg in command {
+        update_hash_bytes(&mut hasher, arg.as_encoded_bytes());
+    }
+    digest_to_hex(hasher.finalize().as_slice())
+}
+
+fn build_last_pass_record(snapshot: &RunSnapshot, salt: &str) -> LastPassRecord {
+    let (env_hashes, raw_env_digest) = hash_env_with_salt(&snapshot.env_snapshot, salt);
+
+    let env_patterns = snapshot.config.env_patterns();
+    let mut pat_hasher = Sha256::new();
+    for p in &env_patterns {
+        update_hash_bytes(&mut pat_hasher, p.as_bytes());
+    }
+
+    let mut scope_hasher = Sha256::new();
+    for s in &snapshot.scopes {
+        update_hash_bytes(&mut scope_hasher, s.as_os_str().as_encoded_bytes());
+    }
+
+    let mut ignore_hasher = Sha256::new();
+    for ig in &snapshot.config.ignore {
+        ignore_hasher.update([u8::from(ig.negated)]);
+        update_hash_bytes(&mut ignore_hasher, ig.pattern.as_bytes());
+    }
+
+    let mut prog_hasher = Sha256::new();
+    if let Some(p) = &snapshot.resolved_program {
+        prog_hasher.update([1u8]);
+        update_hash_bytes(
+            &mut prog_hasher,
+            p.invocation.as_os_str().as_encoded_bytes(),
+        );
+        update_hash_bytes(&mut prog_hasher, p.canonical.as_os_str().as_encoded_bytes());
+        if let Some((size, mtime)) = p.external_stat {
+            prog_hasher.update([1u8]);
+            prog_hasher.update(size.to_le_bytes());
+            prog_hasher.update(mtime.to_le_bytes());
+        } else {
+            prog_hasher.update([0u8]);
+        }
+    } else {
+        prog_hasher.update([0u8]);
+    }
+
+    LastPassRecord {
+        tree_hash: snapshot.tree.as_str().to_string(),
+        env_salt: salt.to_string(),
+        env_hashes,
+        env_hashes_omitted: false,
+        raw_env_digest,
+        env_patterns_digest: digest_to_hex(pat_hasher.finalize().as_slice()),
+        scopes_digest: digest_to_hex(scope_hasher.finalize().as_slice()),
+        ignores_digest: digest_to_hex(ignore_hasher.finalize().as_slice()),
+        extra_files_hash: snapshot.extra_files_hash.clone(),
+        program_identity_hash: digest_to_hex(prog_hasher.finalize().as_slice()),
+        program_content_hash: snapshot.program_content_hash.clone(),
+    }
+}
+
+fn hash_env_with_salt(
+    env: &[(OsString, Option<OsString>)],
+    salt: &str,
+) -> (BTreeMap<String, String>, String) {
+    let mut env_hashes = BTreeMap::new();
+    let mut raw_env_hasher = Sha256::new();
+    update_hash_bytes(&mut raw_env_hasher, salt.as_bytes());
+
+    let mut sorted_env: Vec<(&OsString, &Option<OsString>)> =
+        env.iter().map(|(k, v)| (k, v)).collect();
+    sorted_env.sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+    for (name, val) in sorted_env {
+        update_hash_bytes(&mut raw_env_hasher, name.as_encoded_bytes());
+        if let Some(v) = val {
+            raw_env_hasher.update([1u8]);
+            update_hash_bytes(&mut raw_env_hasher, v.as_encoded_bytes());
+            let clean = sanitize_terminal_text(&name.to_string_lossy());
+            let mut val_hasher = Sha256::new();
+            update_hash_bytes(&mut val_hasher, salt.as_bytes());
+            update_hash_bytes(&mut val_hasher, name.as_encoded_bytes());
+            update_hash_bytes(&mut val_hasher, v.as_encoded_bytes());
+            env_hashes.insert(clean, digest_to_hex(val_hasher.finalize().as_slice()));
+        } else {
+            raw_env_hasher.update([0u8]);
+        }
+    }
+    (
+        env_hashes,
+        digest_to_hex(raw_env_hasher.finalize().as_slice()),
+    )
+}
+
+fn generate_record_salt() -> String {
+    let mut buf = [0u8; 16];
+    #[cfg(unix)]
+    if File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut buf))
+        .is_ok()
+    {
+        return digest_to_hex(&buf);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(std::process::id().to_le_bytes());
+    hasher.update(unix_now_ms().to_le_bytes());
+    hasher.update(TMP_COUNTER.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+    buf.copy_from_slice(&hasher.finalize()[..16]);
+    digest_to_hex(&buf)
+}
+
+fn describe_miss_reason(
+    repo: &GitRepo,
+    store: &CacheStore,
+    command: &[OsString],
+    snapshot: &RunSnapshot,
+    fresh: bool,
+    expired: Option<(u64, Duration)>,
+) -> String {
+    if fresh {
+        return "forced fresh run".to_string();
+    }
+    if let Some((age_ms, limit)) = expired {
+        return format!(
+            "expired: {} >= {}",
+            format_duration(Duration::from_millis(age_ms)),
+            format_duration(limit)
+        );
+    }
+    let last_id = compute_last_pass_id(&repo.rel_cwd, command);
+    let Some(prev) = store.load_last_pass(&last_id) else {
+        return "no recorded pass for this command".to_string();
+    };
+    let cur = build_last_pass_record(snapshot, &prev.env_salt);
+    let mut reasons: Vec<String> = Vec::new();
+
+    let filters_changed =
+        prev.scopes_digest != cur.scopes_digest || prev.ignores_digest != cur.ignores_digest;
+    if prev.scopes_digest != cur.scopes_digest {
+        reasons.push("scope changed".to_string());
+    }
+    if prev.ignores_digest != cur.ignores_digest {
+        reasons.push("ignore rules changed".to_string());
+    }
+    if !filters_changed && prev.tree_hash != cur.tree_hash {
+        let tree_detail = TreeHash::parse(prev.tree_hash.clone())
+            .and_then(|old_tree| {
+                repo.diff_tree_paths(&old_tree, &snapshot.tree, MAX_DIRTY_PATHS_DISPLAYED)
+                    .ok()
+            })
+            .filter(|diff| !diff.paths.is_empty())
+            .map_or_else(
+                || "tree changed".to_string(),
+                |diff| {
+                    let mut text = format!("tree changed: {}", diff.paths.join(", "));
+                    if diff.extra > 0 {
+                        let _ = write!(text, " (+{} more)", diff.extra);
+                    }
+                    text
+                },
+            );
+        reasons.push(tree_detail);
+    }
+
+    if prev.raw_env_digest != cur.raw_env_digest
+        || prev.env_patterns_digest != cur.env_patterns_digest
+    {
+        let changed: Vec<String> = if prev.env_hashes_omitted {
+            Vec::new()
+        } else {
+            let mut keys: BTreeSet<&str> = BTreeSet::new();
+            for k in prev.env_hashes.keys().chain(cur.env_hashes.keys()) {
+                keys.insert(k.as_str());
+            }
+            keys.into_iter()
+                .filter(|&k| prev.env_hashes.get(k) != cur.env_hashes.get(k))
+                .map(sanitize_terminal_text)
+                .collect()
+        };
+        if !changed.is_empty() {
+            let shown: Vec<&str> = changed
+                .iter()
+                .take(MAX_DIRTY_PATHS_DISPLAYED)
+                .map(String::as_str)
+                .collect();
+            let mut text = format!("env changed: {}", shown.join(", "));
+            if changed.len() > MAX_DIRTY_PATHS_DISPLAYED {
+                let _ = write!(
+                    text,
+                    " (+{} more)",
+                    changed.len() - MAX_DIRTY_PATHS_DISPLAYED
+                );
+            }
+            reasons.push(text);
+        } else if prev.env_patterns_digest != cur.env_patterns_digest {
+            reasons.push("env patterns changed".to_string());
+        } else {
+            reasons.push("env changed".to_string());
+        }
+    }
+
+    if prev.extra_files_hash != cur.extra_files_hash {
+        reasons.push("configured files changed".to_string());
+    }
+    let content_changed = match (&prev.program_content_hash, &cur.program_content_hash) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    };
+    if prev.program_identity_hash != cur.program_identity_hash || content_changed {
+        reasons.push("executable changed".to_string());
+    }
+
+    if reasons.is_empty() {
+        "no stored entry (evicted, or removed by a later failed run)".to_string()
+    } else {
+        reasons.join("; ")
+    }
+}
+
+fn update_hash_bytes(hasher: &mut Sha256, bytes: &[u8]) {
+    let len = u64::try_from(bytes.len()).expect("length fits in u64");
+    hasher.update(len.to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn digest_to_hex(digest: &[u8]) -> String {
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
 }
 
 fn format_verbose_env_value(name: &OsString, val: &OsString) -> String {
@@ -1272,7 +1760,10 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex
 }
 
-fn create_unique_tmp_file(tmp_dir: &Path) -> Result<(PathBuf, File), CacheError> {
+fn create_unique_tmp_file_mode(
+    tmp_dir: &Path,
+    private_mode: bool,
+) -> Result<(PathBuf, File), CacheError> {
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1281,7 +1772,16 @@ fn create_unique_tmp_file(tmp_dir: &Path) -> Result<(PathBuf, File), CacheError>
     for attempt in 0..1024u32 {
         let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = tmp_dir.join(format!("entry-{pid}-{nanos}-{seq}-{attempt}.tmp"));
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private_mode {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private_mode;
+        match opts.open(&path) {
             Ok(file) => return Ok((path, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => {
@@ -1437,7 +1937,71 @@ mod tests {
         store.store(&k_c, &fail_entry).unwrap();
         assert!(store.load(&k_c).is_none());
 
+        assert_last_pass_bounds_and_pruning(&store, &entry, &k_a, &k_b, &k_c);
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_last_pass_bounds_and_pruning(
+        store: &CacheStore,
+        entry: &CacheEntry,
+        k_a: &CacheKey,
+        k_b: &CacheKey,
+        k_c: &CacheKey,
+    ) {
+        let mut huge_env = BTreeMap::new();
+        for i in 0..1_200 {
+            huge_env.insert(format!("VAR_{i:04}"), "a".repeat(64));
+        }
+        let huge_rec = LastPassRecord {
+            tree_hash: entry.meta.tree_hash.clone(),
+            env_salt: "00112233".into(),
+            env_hashes: huge_env,
+            env_hashes_omitted: false,
+            raw_env_digest: "deadbeef".into(),
+            env_patterns_digest: "cafebabe".into(),
+            scopes_digest: "1111".into(),
+            ignores_digest: "2222".into(),
+            extra_files_hash: None,
+            program_identity_hash: "3333".into(),
+            program_content_hash: None,
+        };
+        store
+            .store_with_last_pass(k_a, entry, "id-a", &huge_rec)
+            .unwrap();
+        let loaded_huge = store.load_last_pass("id-a").unwrap();
+        assert!(
+            loaded_huge.env_hashes_omitted && loaded_huge.env_hashes.is_empty(),
+            "oversized env_hashes must be omitted on write so record remains readable"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(store.last_path("id-a"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "last-pass record must use 0600 permissions");
+        }
+
+        // Storing 3 distinct last-pass records with max_entries=2 must keep strictly <= 2.
+        let small = LastPassRecord {
+            env_hashes: BTreeMap::new(),
+            ..huge_rec
+        };
+        store
+            .store_with_last_pass(k_b, entry, "id-b", &small)
+            .unwrap();
+        store
+            .store_with_last_pass(k_c, entry, "id-c", &small)
+            .unwrap();
+        let last_count = fs::read_dir(store.last_dir()).unwrap().count();
+        assert!(
+            last_count <= 2,
+            "last-pass dir must respect max_entries=2, found {last_count}"
+        );
+        assert!(store.load_last_pass("id-c").is_some());
     }
 
     fn assert_key_context_formatting() {
@@ -1452,6 +2016,7 @@ mod tests {
                 ),
                 (OsString::from("CI"), None),
             ],
+            &["DB_URL".to_string()],
             &[PathBuf::from(".env.missing")],
         );
         assert!(
@@ -1470,6 +2035,29 @@ mod tests {
             ctx.contains("missing files: .env.missing"),
             "missing files must appear in verbose key context: {ctx}"
         );
-        assert_eq!(format_key_context(Path::new(""), &[], &[], &[]), "env none");
+        assert_eq!(
+            format_key_context(Path::new(""), &[], &[], &[], &[]),
+            "env none"
+        );
+        assert_eq!(
+            format_key_context(
+                Path::new(""),
+                &[],
+                &[],
+                &["APP_*".to_string(), "DB_*".to_string()],
+                &[],
+            ),
+            "env none (2 patterns, 0 matches)"
+        );
+        assert_eq!(
+            format_key_context(
+                Path::new(""),
+                &[],
+                &[],
+                &["DB_URL".to_string(), "APP_*".to_string()],
+                &[],
+            ),
+            "env none (1 configured, 1 pattern, 0 matches)"
+        );
     }
 }
