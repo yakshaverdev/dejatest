@@ -8,8 +8,8 @@ First check whether `.dejatest.toml`, `<git-common-dir>/dejatest/config.toml`, o
 
 - **Already configured** — skip asking local-only vs shared (unless the user wants to switch modes) and run this audit checklist:
   1. Compare `env` in config against env vars tests currently read in code/CI (use `!NAME` or `!GLOB*` to exclude noisy vars matched by a wildcard).
-  2. Check for new test suites, monorepo packages, or uncacheable scripts that need `[[rules]]`. Older `[scopes]` tables make the config invalid (all runs become uncached and `explain` exits 1) — move them to `[[rules]]` and remove `--scope @name` from scripts, hooks, and agent notes.
-  3. Run `dejatest explain [--scope ...] -- <cmd>` (from the same directory and with the same env vars and `--scope` flags callers use) on each configured command to verify matched rules, scopes, and env vars.
+  2. Check for new test suites, monorepo packages, uncacheable scripts (`cache = false`), or local-only suites (`remote = false` when `[remote]` is configured) that need `[[rules]]`. Older `[scopes]` tables make the config invalid (all runs become uncached and `explain` exits 1) — move them to `[[rules]]` and remove `--scope @name` from scripts, hooks, and agent notes.
+  3. Run `dejatest explain [--scope ...] -- <cmd>` (from the same directory and with the same env vars and `--scope` flags callers use) on each configured command to verify matched rules, scopes, env vars, and remote target (when present; `explain` makes no remote cache requests).
   4. Re-verify a real `stored` → `cached` hit on each cacheable command.
 - **First-time setup** — before editing any files, ask the user which setup they want:
   - **Local-only** — touches zero tracked files (best for shared team or open-source repos where only you use `dejatest`).
@@ -32,7 +32,7 @@ Zero config is required if the defaults already work. If you need custom inputs 
 
 - **Local-only:** `<git-common-dir>/dejatest/config.toml` (find `<git-common-dir>` via `git rev-parse --git-common-dir`; shared across all worktrees and invisible to git).
 - **Shared repo:** `.dejatest.toml` at the repository root.
-- **Merging & migrating local → shared:** if both files exist, lists (`env`, `files`, `ignore`) and `[[rules]]` are merged and the shorter `max_age` wins. When moving from local-only to shared, commit `.dejatest.toml` first and do **not** delete `<git-common-dir>/dejatest/config.toml` until other active worktrees have `.dejatest.toml` checked out.
+- **Merging & migrating local → shared:** if both files exist, lists (`env`, `files`, `ignore`) and `[[rules]]` are merged, the shorter `max_age` wins, and local `[remote]` fields override repo `[remote]` fields. When moving from local-only to shared, commit `.dejatest.toml` first and do **not** delete `<git-common-dir>/dejatest/config.toml` until other active worktrees have `.dejatest.toml` checked out.
 
 Supported fields (all optional):
 
@@ -42,11 +42,23 @@ files = [".env"]                       # repo-relative gitignored regular files 
 ignore = ["docs/", "!docs/fixtures/"]  # repo-relative globs excluded (`!` re-includes)
 max_age = "24h"                        # optional expiry (s, m, h, d) for date-sensitive tests
 
-# Keep `[[rules]]` last. Match by `cwd` (literal repo-relative dir prefix, no `*`),
-# `command` (argv prefix with `*` globs), or both. Rules accept `env`, `files`,
-# `ignore`, `scope` (repo-relative literal paths), `max_age`, and `cache`.
-# All matching rules merge onto globals; shortest `max_age` wins and `cache = false`
-# always disables caching (even under `--fresh`).
+# Optional S3 / Cloudflare R2 remote cache (omit unless sharing across machines/CI).
+# Never put credentials in TOML — set DEJATEST_S3_ACCESS_KEY_ID and
+# DEJATEST_S3_SECRET_ACCESS_KEY (plus optional DEJATEST_S3_SESSION_TOKEN and
+# DEJATEST_REMOTE_SIGNING_KEY) in the environment.
+# [remote]
+# url = "s3://my-bucket/dejatest"
+# endpoint = "https://<account>.r2.cloudflarestorage.com"  # R2/S3-compatible endpoint; omit for AWS S3
+# region = "auto"                      # default: `auto` with endpoint, `us-east-1` on AWS S3 (set AWS bucket region when omitting `endpoint`)
+# mode = "read-write"                  # `read-write` (default) or `read`
+# tag = "rust-1.89"                    # optional toolchain/image tag
+
+# Keep `[remote]` and `[[rules]]` after top-level keys. Match by `cwd` (literal
+# repo-relative dir prefix, no `*`), `command` (argv prefix with `*` globs), or both.
+# Rules accept `env`, `files`, `ignore`, `scope` (repo-relative literal paths),
+# `max_age`, `cache`, and `remote`. All matching rules merge onto globals; shortest
+# `max_age` wins, `cache = false` always disables caching (even under `--fresh`),
+# and `remote = false` keeps local caching while skipping remote fetch/upload.
 [[rules]]
 command = ["mix", "test"]
 ignore = ["web/"]                      # prefer per-rule `ignore` over allowlist `scope`
@@ -77,13 +89,14 @@ Guidelines:
 
 - Do not double-wrap an entrypoint that already calls `dejatest`.
 - Keep env vars consistent between ad-hoc runs and wrapper scripts (for example `MIX_ENV=test`) so they share cache entries.
-- Do not wrap watch/interactive modes, stateful flags like `--lf`, or runs whose written files are needed afterwards (coverage reports, JUnit XML, build artifacts). For uncacheable commands that an agent might still pass to `dejatest`, add a `[[rules]]` entry with `cache = false`.
+- Do not wrap watch/interactive modes, stateful flags like `--lf`, or runs whose written files are needed afterwards (coverage reports, JUnit XML, build artifacts). For uncacheable commands that an agent might still pass to `dejatest`, add a `[[rules]]` entry with `cache = false` (or `remote = false` for suites safe to cache locally but not across machines).
+- When configuring `[remote]`, never put credentials in TOML; pass `DEJATEST_S3_ACCESS_KEY_ID`, `DEJATEST_S3_SECRET_ACCESS_KEY` (and optional `DEJATEST_S3_SESSION_TOKEN` / `DEJATEST_REMOTE_SIGNING_KEY`) via environment variables. Give untrusted PR jobs read-only bucket credentials or none (`DEJATEST_REMOTE_MODE=read` alone does not protect write credentials) and do not expose `DEJATEST_REMOTE_SIGNING_KEY`. Set `tag` if machines on the same OS/arch differ in toolchain or container image, and add `env = ["!CI"]` (globally or on a rule) only for commands whose behavior does not depend on `CI` when sharing hits between CI and dev machines.
 - `dejatest` only sees git-visible files plus configured `files` and `env` — not live external services/APIs, clocks, git commit history or branch names, uncommitted submodule edits, or gitignored dependency folders (`node_modules`, `.venv`). Skip caching suites whose results depend on those (or use `max_age` for date-sensitive tests).
 - `dejatest` caches passing runs (exit 0) only; failures are never stored.
 
 ## 5. Verify a real cache hit
 
-First inspect each configured command with `dejatest explain [--scope ...] -- <cmd>` (for a wrapped entrypoint, inspect the inner command from the same directory and with the same env vars): confirm `Rules`, `Scope` (when present), and `Env` for cacheable commands, and `Status: uncached (disabled by rule: ...)` for `cache = false` commands.
+First inspect each configured command with `dejatest explain [--scope ...] -- <cmd>` (for a wrapped entrypoint, inspect the inner command from the same directory and with the same env vars; `explain` makes no remote cache requests and reports local hit/miss only): confirm `Rules`, `Scope`, `Remote` (when present), and `Env` for cacheable commands, and `Status: uncached (disabled by rule: ...)` for `cache = false` commands.
 
 Then run each cacheable test command twice:
 
