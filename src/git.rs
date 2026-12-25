@@ -39,17 +39,6 @@ pub struct TreeDiffSummary {
     pub includes_config: bool,
 }
 
-/// Tree hash plus optional diagnostic warnings (such as `ignore` patterns that
-/// matched zero files in an unscoped working tree).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TreeHashReport {
-    pub hash: TreeHash,
-    pub unmatched_ignores: Vec<String>,
-    pub ignore_checks_capped: bool,
-}
-
-const MAX_UNMATCHED_IGNORE_CHECKS: usize = 32;
-
 /// Replace ASCII/Unicode control and bidirectional override characters so
 /// arbitrary filenames or error messages are safe on a single stderr line.
 #[must_use]
@@ -343,18 +332,6 @@ impl GitRepo {
         scopes: &[PathBuf],
         ignores: &[IgnoreRule],
     ) -> Result<TreeHash, GitError> {
-        self.tree_hash_filtered_with_diagnostics(scopes, ignores, false)
-            .map(|r| r.hash)
-    }
-
-    /// Hash the working tree and, when `check_unmatched_ignores` is true on an
-    /// unscoped tree, also report any `ignore` patterns that matched zero files.
-    pub fn tree_hash_filtered_with_diagnostics(
-        &self,
-        scopes: &[PathBuf],
-        ignores: &[IgnoreRule],
-        check_unmatched_ignores: bool,
-    ) -> Result<TreeHashReport, GitError> {
         let temp_dir = create_unique_temp_dir(&self.git_dir)?;
         let _guard = TempIndexDirGuard {
             dir: temp_dir.clone(),
@@ -408,15 +385,9 @@ impl GitRepo {
         }
 
         let has_active_ignore = ignores.iter().any(|r| !r.negated);
-        let (unmatched_ignores, ignore_checks_capped) = if has_active_ignore {
-            self.apply_ignore_rules(
-                &temp_index,
-                ignores,
-                check_unmatched_ignores && scopes.is_empty(),
-            )?
-        } else {
-            (Vec::new(), false)
-        };
+        if has_active_ignore {
+            self.apply_ignore_rules(&temp_index, ignores)?;
+        }
 
         let tree_out = self
             .git_with_temp_index(&temp_index)
@@ -451,91 +422,32 @@ impl GitRepo {
             return Err(GitError::EmptyFilteredTree);
         }
 
-        Ok(TreeHashReport {
-            hash,
-            unmatched_ignores,
-            ignore_checks_capped,
-        })
+        Ok(hash)
     }
 
     fn apply_ignore_rules(
         &self,
         temp_index: &Path,
         ignores: &[IgnoreRule],
-        check_unmatched: bool,
-    ) -> Result<(Vec<String>, bool), GitError> {
-        let mut pos_rules: Vec<&IgnoreRule> = Vec::new();
-        let mut neg_rules: Vec<&IgnoreRule> = Vec::new();
+    ) -> Result<(), GitError> {
+        let mut positives: Vec<OsString> = Vec::new();
+        let mut negatives: Vec<OsString> = Vec::new();
         for ig in ignores {
             if ig.negated {
-                neg_rules.push(ig);
+                negatives.extend(negative_rule_pathspecs(ig));
             } else {
-                pos_rules.push(ig);
+                positives.push(OsString::from(format!(":(top,glob){}", ig.pattern)));
             }
         }
-        let positives: Vec<OsString> = pos_rules
-            .iter()
-            .map(|ig| OsString::from(format!(":(top,glob){}", ig.pattern)))
-            .collect();
         // Resolve positive ignores and `!` exceptions in separate `ls-files` calls
         // so git's common-prefix optimization never misapplies wildcard exceptions
         // like `ignore = ["docs/", "!**/keep.md"]`.
         let mut to_remove = self.ls_matching_in_index(temp_index, &positives)?;
-        let had_positive_matches = !to_remove.is_empty();
-        let mut unmatched = Vec::new();
-        let mut capped = false;
-
-        if check_unmatched {
-            if !had_positive_matches {
-                for ig in &pos_rules {
-                    unmatched.push(ig.pattern.clone());
-                }
-                for ig in &neg_rules {
-                    unmatched.push(format!("!{}", ig.pattern));
-                }
-                return Ok((unmatched, false));
-            }
-            if pos_rules.len() > 1 {
-                for ig in pos_rules.iter().take(MAX_UNMATCHED_IGNORE_CHECKS) {
-                    let spec = [OsString::from(format!(":(top,glob){}", ig.pattern))];
-                    if self.ls_matching_in_index(temp_index, &spec)?.is_empty() {
-                        unmatched.push(ig.pattern.clone());
-                    }
-                }
-                if pos_rules.len() > MAX_UNMATCHED_IGNORE_CHECKS {
-                    capped = true;
-                }
-            }
-        }
-
-        if !neg_rules.is_empty() && had_positive_matches {
-            let mut kept: HashSet<Vec<u8>> = HashSet::new();
-            if check_unmatched {
-                let remove_set: HashSet<&[u8]> = to_remove.iter().map(Vec::as_slice).collect();
-                let check_count = neg_rules.len().min(MAX_UNMATCHED_IGNORE_CHECKS);
-                for ig in &neg_rules[..check_count] {
-                    let specs = negative_rule_pathspecs(ig);
-                    let matches = self.ls_matching_in_index(temp_index, &specs)?;
-                    if !matches.iter().any(|p| remove_set.contains(p.as_slice())) {
-                        unmatched.push(format!("!{}", ig.pattern));
-                    }
-                    kept.extend(matches);
-                }
-                if neg_rules.len() > check_count {
-                    capped = true;
-                    let mut rest_specs: Vec<OsString> = Vec::new();
-                    for ig in &neg_rules[check_count..] {
-                        rest_specs.extend(negative_rule_pathspecs(ig));
-                    }
-                    kept.extend(self.ls_matching_in_index(temp_index, &rest_specs)?);
-                }
-            } else {
-                let mut negatives: Vec<OsString> = Vec::new();
-                for ig in &neg_rules {
-                    negatives.extend(negative_rule_pathspecs(ig));
-                }
-                kept.extend(self.ls_matching_in_index(temp_index, &negatives)?);
-            }
+        if !to_remove.is_empty() && !negatives.is_empty() {
+            let kept: HashSet<Vec<u8>> = self
+                .ls_matching_in_index(temp_index, &negatives)?
+                .into_iter()
+                .collect();
             if !kept.is_empty() {
                 to_remove.retain(|p| !kept.contains(p));
             }
@@ -544,7 +456,7 @@ impl GitRepo {
         if !to_remove.is_empty() {
             self.remove_paths_from_index(temp_index, &to_remove)?;
         }
-        Ok((unmatched, capped))
+        Ok(())
     }
 
     /// Return up to `limit` paths that differ between two tree hashes, plus the

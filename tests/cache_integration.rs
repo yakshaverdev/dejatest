@@ -1136,14 +1136,14 @@ fn assert_named_scopes(wt: &Path, local_cfg: &Path) {
     assert_eq!(String::from_utf8_lossy(&sym2.stdout), "BAD\n");
     assert!(!String::from_utf8_lossy(&sym2.stderr).contains("dejatest: cached"));
 
-    assert_env_exclusions_unmatched_ignore_explain_and_nearest_pass(wt, local_cfg);
+    assert_env_exclusions_explain_and_nearest_pass(wt, local_cfg);
 }
 
-fn assert_env_exclusions_unmatched_ignore_explain_and_nearest_pass(wt: &Path, local_cfg: &Path) {
-    // `!` exclusions in `env`, unmatched `ignore` warning, and `dejatest explain` dry-run.
+fn assert_env_exclusions_explain_and_nearest_pass(wt: &Path, local_cfg: &Path) {
+    // `!` exclusions in `env` and `dejatest explain` dry-run.
     fs::write(
         local_cfg,
-        "env = [\"DATASETS_*\", \"!DATASETS_LOCK\"]\nignore = [\"docs/\", \"dcos/\"]\n",
+        "env = [\"DATASETS_*\", \"!DATASETS_LOCK\"]\nignore = [\"docs/\"]\n",
     )
     .unwrap();
     let probe_cmd = ["sh", "-c", "cat app.txt"];
@@ -1157,8 +1157,7 @@ fn assert_env_exclusions_unmatched_ignore_explain_and_nearest_pass(wt: &Path, lo
     assert!(
         ex_miss_out.contains("Status:     MISS")
             && ex_miss_out.contains("DATASETS_A=<")
-            && !ex_miss_out.contains("DATASETS_LOCK")
-            && ex_miss_out.contains("unmatched ignore: dcos/**"),
+            && !ex_miss_out.contains("DATASETS_LOCK"),
         "explain={ex_miss_out}"
     );
 
@@ -1168,8 +1167,9 @@ fn assert_env_exclusions_unmatched_ignore_explain_and_nearest_pass(wt: &Path, lo
         &["--verbose", "--", probe_cmd[0], probe_cmd[1], probe_cmd[2]],
         &[("DATASETS_A", "one"), ("DATASETS_LOCK", "v1")],
     );
+    assert_eq!(p1.status.code(), Some(0));
     assert!(
-        String::from_utf8_lossy(&p1.stderr).contains("unmatched ignore: dcos/**"),
+        String::from_utf8_lossy(&p1.stderr).contains("dejatest: stored"),
         "stderr={}",
         String::from_utf8_lossy(&p1.stderr)
     );
@@ -1211,6 +1211,10 @@ fn assert_env_exclusions_unmatched_ignore_explain_and_nearest_pass(wt: &Path, lo
         String::from_utf8_lossy(&ex_nested.stdout)
     );
 
+    assert_nearest_pass_history(wt, local_cfg);
+}
+
+fn assert_nearest_pass_history(wt: &Path, local_cfg: &Path) {
     // Nearest-pass comparison: store plain run, then CI=1 run, edit app.txt, then run BOTH
     // plain AND CI=1 -> each mode blames only `app.txt`, NOT `CI`.
     fs::write(local_cfg, "env = [\"DATASETS_*\"]\n").unwrap();

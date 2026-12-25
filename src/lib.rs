@@ -1,7 +1,10 @@
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod explain;
 pub mod git;
+pub mod history;
 pub mod key;
 pub mod runner;
 pub mod stats;
+pub mod store;

@@ -3,8 +3,9 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 
 use clap::Parser;
-use dejatest::cache::{RunOptions, execute_cached_to_exit_code, explain_command_to_exit_code};
+use dejatest::cache::{RunOptions, execute_cached_to_exit_code};
 use dejatest::cli::{Action, Cli};
+use dejatest::explain::explain_command_to_exit_code;
 use dejatest::git::GitRepo;
 use dejatest::stats::{EventLog, StatsSummary};
 

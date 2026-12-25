@@ -9,7 +9,7 @@ First check whether `.dejatest.toml`, `<git-common-dir>/dejatest/config.toml`, o
 - **Already configured** — skip asking local-only vs shared (unless the user wants to switch modes) and run this audit checklist:
   1. Compare `env` in config against env vars tests currently read in code/CI (use `!NAME` or `!GLOB*` to exclude noisy vars matched by a wildcard).
   2. Check for new test suites or monorepo packages that need entries in `[scopes]` or agent notes.
-  3. Run `dejatest explain [--scope ...] -- <cmd>` on each configured command to verify scopes and matched env vars, and run `dejatest explain` once **without `--scope`** to check repo-level `ignore` rules for `unmatched ignore:` warnings (scoped runs skip repo-wide ignore checks).
+  3. Run `dejatest explain [--scope ...] -- <cmd>` on each configured command to verify scopes and matched env vars.
   4. Re-verify a real `stored` → `cached` hit on each command.
 - **First-time setup** — before editing any files, ask the user which setup they want:
   - **Local-only** — touches zero tracked files (best for shared team or open-source repos where only you use `dejatest`).
@@ -77,6 +77,6 @@ Confirm:
 
 1. The first run passes and prints `dejatest: stored (...)`.
 2. The second run prints `dejatest: cached (...)` at the end of output and skips execution.
-3. The printed `env` / `cwd` / `scope` context matches how agents and scripts will run it (and no unexpected `missing files:` or `unmatched ignore:` warnings appear). You can also inspect any command without running it via `dejatest explain [--scope ...] -- <cmd>`.
+3. The printed `env` / `cwd` / `scope` context matches how agents and scripts will run it (and no unexpected `missing files:` warnings appear). You can also inspect any command without running it via `dejatest explain [--scope ...] -- <cmd>`.
 4. If the first run reports `dirty tree: ...`, inspect the listed paths: prevent commands from rewriting tracked files (such as lockfiles), or ignore stray generated files that are not test inputs, then re-verify.
 5. On a first-time setup only, you can optionally run `dejatest stats --reset` afterwards so setup probe runs do not skew repository stats (do not reset when auditing an existing setup).

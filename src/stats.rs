@@ -8,7 +8,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::cache::{RunOutcome, format_duration};
+use crate::cache::RunOutcome;
+use crate::explain::format_duration;
 use crate::git::sanitize_terminal_text;
 
 const MAX_COMMAND_DISPLAY_CHARS: usize = 256;
