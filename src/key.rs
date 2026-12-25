@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::config::IgnoreRule;
 use crate::git::TreeHash;
 
-const KEY_VERSION: &[u8] = b"dejatest-key-v5";
+const KEY_VERSION: &[u8] = b"dejatest-key-v6";
 
 pub(crate) const INTERNAL_CONTROL_ENV_VARS: &[&str] = &[
     "DEJATEST_ACTIVE",
@@ -89,6 +89,7 @@ pub struct CacheKeyInput<'a> {
     pub env: Vec<(OsString, Option<OsString>)>,
     pub env_patterns: &'a [String],
     pub scopes: &'a [PathBuf],
+    pub external_scope_symlinks: &'a [(PathBuf, PathBuf)],
     pub ignores: &'a [IgnoreRule],
     pub extra_files_hash: Option<&'a str>,
     pub program_content_hash: Option<&'a str>,
@@ -150,6 +151,12 @@ impl CacheKey {
             update_bytes(&mut hasher, scope.as_os_str().as_encoded_bytes());
         }
 
+        update_len(&mut hasher, input.external_scope_symlinks.len());
+        for (link, target) in input.external_scope_symlinks {
+            update_bytes(&mut hasher, link.as_os_str().as_encoded_bytes());
+            update_bytes(&mut hasher, target.as_os_str().as_encoded_bytes());
+        }
+
         update_len(&mut hasher, input.ignores.len());
         for ig in input.ignores {
             hasher.update([u8::from(ig.negated)]);
@@ -185,6 +192,27 @@ impl CacheKey {
 #[must_use]
 pub fn collect_default_env() -> Vec<(OsString, Option<OsString>)> {
     collect_env(&[])
+}
+
+/// Snapshot [`DEFAULT_ENV_VARS`] plus `extra_specs` (exact names, `*` globs,
+/// and `!` exclusions), then force-include any exact variable names in
+/// `force_include` (so an explicit exact `env = ["VAR"]` on a matching rule is
+/// never silently cancelled by a top-level `!VAR` or `!GLOB*` exclusion).
+#[must_use]
+pub fn collect_env_with_overrides(
+    extra_specs: &[String],
+    force_include: &[String],
+) -> Vec<(OsString, Option<OsString>)> {
+    if force_include.is_empty() {
+        return collect_env(extra_specs);
+    }
+    let mut map: BTreeMap<OsString, Option<OsString>> =
+        collect_env(extra_specs).into_iter().collect();
+    for name in force_include {
+        let key = OsString::from(name);
+        map.entry(key).or_insert_with(|| env::var_os(name));
+    }
+    map.into_iter().collect()
 }
 
 /// Snapshot [`DEFAULT_ENV_VARS`] plus `extra_specs` (exact names, `*` globs,
@@ -307,7 +335,7 @@ pub fn collect_env_from(
 }
 
 /// Iterative O(pattern * text) `*` glob matcher over raw bytes (no exponential backtracking).
-fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+pub(crate) fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let mut star_idx: Option<usize> = None;
     let mut match_idx = 0usize;
@@ -476,6 +504,7 @@ mod tests {
             env,
             env_patterns: &[],
             scopes: &[],
+            external_scope_symlinks: &[],
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
@@ -600,6 +629,7 @@ mod tests {
     ) {
         let env_patterns = ["DATASETS_*".to_string()];
         let scopes = [PathBuf::from("backend")];
+        let ext_symlinks = [(PathBuf::from("/tmp/alias"), PathBuf::from("/tmp/base"))];
         let ignores = [IgnoreRule::exclude("docs/**")];
         let mk = || CacheKeyInput {
             tree_hash,
@@ -609,6 +639,7 @@ mod tests {
             env: env.to_vec(),
             env_patterns: &[],
             scopes: &[],
+            external_scope_symlinks: &[],
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
@@ -625,6 +656,13 @@ mod tests {
                 "scopes",
                 CacheKeyInput {
                     scopes: &scopes,
+                    ..mk()
+                },
+            ),
+            (
+                "external scope symlinks",
+                CacheKeyInput {
+                    external_scope_symlinks: &ext_symlinks,
                     ..mk()
                 },
             ),

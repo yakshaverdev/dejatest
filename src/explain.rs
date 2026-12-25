@@ -7,9 +7,10 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::cache::{
-    DISABLE_ENV_VAR, FRESH_ENV_VAR, RunSnapshot, compute_run_snapshot, env_flag_enabled,
+    DISABLE_ENV_VAR, FRESH_ENV_VAR, RunSnapshot, SnapshotPrep, env_flag_enabled,
+    prepare_run_snapshot,
 };
-use crate::config::{CONFIG_FILE_NAME, LOCAL_CONFIG_DISPLAY_LABEL};
+use crate::config::{CONFIG_FILE_NAME, ConfigDigests, LOCAL_CONFIG_DISPLAY_LABEL};
 use crate::git::{GitRepo, sanitize_terminal_text};
 use crate::history::describe_miss_reason;
 use crate::runner::ACTIVE_ENV_VAR;
@@ -64,17 +65,83 @@ pub fn explain_command_to_exit_code(
             return write_stdout_line(&format!("Status:     uncached ({err})\n"));
         }
     };
-    let snapshot = match compute_run_snapshot(&repo, command, cwd, raw_scopes, true) {
-        Ok(s) => s,
+    let prep = match prepare_run_snapshot(&repo, command, cwd, raw_scopes, true) {
+        Ok(p) => p,
         Err(err) => {
             let _ = writeln!(io::stderr(), "dejatest: {}", sanitize_terminal_text(&err));
             return ExitCode::from(1);
         }
     };
-    let store = CacheStore::for_common_dir(&repo.common_dir);
-    let fresh = env_flag_enabled(FRESH_ENV_VAR);
-    let rendered = render_explain_report(&repo, &store, command, &snapshot, fresh);
+    let rendered = match prep {
+        SnapshotPrep::DisabledByRule {
+            disabled_by,
+            matched_rules,
+            config_digests,
+        } => render_disabled_explain_report(
+            &repo,
+            command,
+            &disabled_by,
+            &matched_rules,
+            &config_digests,
+        ),
+        SnapshotPrep::Ready(snapshot) => {
+            let store = CacheStore::for_common_dir(&repo.common_dir);
+            let fresh = env_flag_enabled(FRESH_ENV_VAR);
+            render_explain_report(&repo, &store, command, &snapshot, fresh)
+        }
+    };
     write_stdout_line(&rendered)
+}
+
+fn render_disabled_explain_report(
+    repo: &GitRepo,
+    command: &[OsString],
+    disabled_by: &[String],
+    matched_rules: &[String],
+    config_digests: &ConfigDigests,
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "Status:     uncached (disabled by rule: {})",
+        disabled_by.join("; ")
+    );
+    write_command_and_cwd(&mut out, repo, command);
+    if !matched_rules.is_empty() {
+        let _ = writeln!(out, "Rules:      {}", matched_rules.join("; "));
+    }
+    write_config_files(&mut out, config_digests);
+    out
+}
+
+fn write_command_and_cwd(out: &mut String, repo: &GitRepo, command: &[OsString]) {
+    if let Some(prog) = command.first() {
+        let prog_clean = sanitize_terminal_text(&prog.to_string_lossy());
+        let suffix = match command.len().saturating_sub(1) {
+            0 => String::new(),
+            1 => " (+1 arg)".to_string(),
+            n => format!(" (+{n} args)"),
+        };
+        let _ = writeln!(out, "Command:    {prog_clean}{suffix}");
+    }
+    let cwd_trimmed = repo.rel_cwd.to_string_lossy();
+    let cwd_trimmed = cwd_trimmed.trim_end_matches('/');
+    if !cwd_trimmed.is_empty() {
+        let _ = writeln!(out, "Cwd:        {}", sanitize_terminal_text(cwd_trimmed));
+    }
+}
+
+fn write_config_files(out: &mut String, config_digests: &ConfigDigests) {
+    let mut cfg_files = Vec::new();
+    if config_digests.repo.is_some() {
+        cfg_files.push(CONFIG_FILE_NAME);
+    }
+    if config_digests.local.is_some() {
+        cfg_files.push(LOCAL_CONFIG_DISPLAY_LABEL);
+    }
+    if !cfg_files.is_empty() {
+        let _ = writeln!(out, "Config:     {}", cfg_files.join(", "));
+    }
 }
 
 fn write_stdout_line(text: &str) -> ExitCode {
@@ -99,7 +166,7 @@ fn render_explain_report(
     let status_line = if fresh {
         "MISS (forced fresh run)".to_string()
     } else {
-        match store.peek_with_status(&snapshot.key, snapshot.config.max_age) {
+        match store.peek_with_status(&snapshot.key, snapshot.effective.max_age) {
             LoadOutcome::Hit(entry) => {
                 let age = format_age(unix_now_secs().saturating_sub(entry.meta.created_unix_secs));
                 let dur = format_duration(Duration::from_millis(entry.meta.duration_ms));
@@ -126,26 +193,13 @@ fn render_explain_report(
     let _ = writeln!(out, "Status:     {status_line}");
     let _ = writeln!(out, "Tree:       {}", snapshot.tree.short());
     let _ = writeln!(out, "Key:        {}", &snapshot.key.as_str()[..12]);
-    if let Some(prog) = command.first() {
-        let prog_clean = sanitize_terminal_text(&prog.to_string_lossy());
-        let suffix = match command.len().saturating_sub(1) {
-            0 => String::new(),
-            1 => " (+1 arg)".to_string(),
-            n => format!(" (+{n} args)"),
-        };
-        let _ = writeln!(out, "Command:    {prog_clean}{suffix}");
-    }
+    write_command_and_cwd(&mut out, repo, command);
     if let Some(prog) = &snapshot.resolved_program {
         let _ = writeln!(
             out,
             "Executable: {}",
             sanitize_terminal_text(&prog.canonical.to_string_lossy())
         );
-    }
-    let cwd_trimmed = repo.rel_cwd.to_string_lossy();
-    let cwd_trimmed = cwd_trimmed.trim_end_matches('/');
-    if !cwd_trimmed.is_empty() {
-        let _ = writeln!(out, "Cwd:        {}", sanitize_terminal_text(cwd_trimmed));
     }
     if !snapshot.scopes.is_empty() {
         let shown: Vec<String> = snapshot
@@ -155,25 +209,23 @@ fn render_explain_report(
             .collect();
         let _ = writeln!(out, "Scope:      {}", shown.join(", "));
     }
-    let env_summary = format_verbose_env_segment(&snapshot.env_snapshot, &snapshot.config.env);
+    if !snapshot.effective.matched_rules.is_empty() {
+        let _ = writeln!(
+            out,
+            "Rules:      {}",
+            snapshot.effective.matched_rules.join("; ")
+        );
+    }
+    let env_summary = format_verbose_env_segment(&snapshot.env_snapshot, &snapshot.effective.env);
     let _ = writeln!(
         out,
         "Env:        {}",
         env_summary.trim_start_matches("env ")
     );
-    if let Some(max_age) = snapshot.config.max_age {
+    if let Some(max_age) = snapshot.effective.max_age {
         let _ = writeln!(out, "Max age:    {}", format_duration(max_age));
     }
-    let mut cfg_files = Vec::new();
-    if snapshot.config_digests.repo.is_some() {
-        cfg_files.push(CONFIG_FILE_NAME);
-    }
-    if snapshot.config_digests.local.is_some() {
-        cfg_files.push(LOCAL_CONFIG_DISPLAY_LABEL);
-    }
-    if !cfg_files.is_empty() {
-        let _ = writeln!(out, "Config:     {}", cfg_files.join(", "));
-    }
+    write_config_files(&mut out, &snapshot.config_digests);
     if !snapshot.missing_files.is_empty() {
         let warning = format_path_list_warning("missing files", &snapshot.missing_files);
         let _ = writeln!(out, "Warnings:   {warning}");
@@ -203,6 +255,7 @@ pub fn format_cache_header(
 pub fn format_key_context(
     rel_cwd: &Path,
     scopes: &[PathBuf],
+    matched_rules: &[String],
     env: &[(OsString, Option<OsString>)],
     configured_env: &[String],
     missing_files: &[PathBuf],
@@ -230,6 +283,28 @@ pub fn format_key_context(
             );
         }
         parts.push(scope_text);
+    }
+
+    if !matched_rules.is_empty() {
+        let shown: Vec<&str> = matched_rules
+            .iter()
+            .take(MAX_DIRTY_PATHS_DISPLAYED)
+            .map(String::as_str)
+            .collect();
+        let prefix = if matched_rules.len() == 1 {
+            "rule"
+        } else {
+            "rules"
+        };
+        let mut rule_text = format!("{prefix} {}", shown.join("; "));
+        if matched_rules.len() > MAX_DIRTY_PATHS_DISPLAYED {
+            let _ = write!(
+                rule_text,
+                " (+{} more)",
+                matched_rules.len() - MAX_DIRTY_PATHS_DISPLAYED
+            );
+        }
+        parts.push(rule_text);
     }
 
     parts.push(format_verbose_env_segment(env, configured_env));
@@ -389,6 +464,7 @@ mod tests {
         let ctx = format_key_context(
             Path::new("apps/web/"),
             &[PathBuf::from("backend")],
+            &["cwd=apps/web".to_string()],
             &[
                 (OsString::from("MIX_ENV"), Some(OsString::from("test"))),
                 (
@@ -401,7 +477,9 @@ mod tests {
             &[PathBuf::from(".env.missing")],
         );
         assert!(
-            ctx.contains("cwd apps/web") && ctx.contains("scope backend"),
+            ctx.contains("cwd apps/web")
+                && ctx.contains("scope backend")
+                && ctx.contains("rule cwd=apps/web"),
             "{ctx}"
         );
         assert!(
@@ -417,12 +495,13 @@ mod tests {
             "warnings must appear in verbose key context: {ctx}"
         );
         assert_eq!(
-            format_key_context(Path::new(""), &[], &[], &[], &[]),
+            format_key_context(Path::new(""), &[], &[], &[], &[], &[]),
             "env none"
         );
         assert_eq!(
             format_key_context(
                 Path::new(""),
+                &[],
                 &[],
                 &[],
                 &[
@@ -437,6 +516,7 @@ mod tests {
         assert_eq!(
             format_key_context(
                 Path::new(""),
+                &[],
                 &[],
                 &[],
                 &["DB_URL".to_string(), "APP_*".to_string()],

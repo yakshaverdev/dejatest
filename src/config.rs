@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeSet, VecDeque};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::fs::{self, File};
@@ -9,8 +9,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-use crate::git::GitRepo;
-use crate::key::INTERNAL_CONTROL_ENV_VARS;
+use crate::git::{GitRepo, sanitize_terminal_text};
+use crate::key::{INTERNAL_CONTROL_ENV_VARS, wildcard_match};
 
 /// Optional committed repository configuration file at the git worktree root.
 pub const CONFIG_FILE_NAME: &str = ".dejatest.toml";
@@ -24,8 +24,10 @@ pub const LOCAL_CONFIG_DISPLAY_LABEL: &str = "<git-common-dir>/dejatest/config.t
 
 const MAX_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_EXTRA_FILES_COUNT: usize = 256;
-const MAX_NAMED_SCOPES: usize = 256;
+const MAX_RULES: usize = 256;
 const MAX_PATHS_PER_SCOPE: usize = 256;
+const MAX_COMMAND_TOKENS: usize = 64;
+const MAX_COMMAND_TOKEN_BYTES: usize = 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_EXTRA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_EXTRA_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -60,25 +62,242 @@ impl IgnoreRule {
     }
 }
 
+/// Distinguishes bare `PATH` commands (`test`), relative path invocations
+/// (`./test`, `scripts/e2e.sh`), and absolute paths (`/bin/cat`) so rules never
+/// confuse a local script with a system command or vice versa.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProgMatchKind {
+    #[default]
+    Bare,
+    Relative,
+    Absolute,
+}
+
+/// Conditional per-directory / per-command rule from `[[rules]]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ConfigRule {
+    pub cwd: Option<PathBuf>,
+    pub command: Option<Vec<String>>,
+    pub command_prog_kind: ProgMatchKind,
+    pub env: Vec<String>,
+    pub files: Vec<PathBuf>,
+    pub ignore: Vec<IgnoreRule>,
+    pub scope: Vec<PathBuf>,
+    pub max_age: Option<Duration>,
+    pub cache: Option<bool>,
+}
+
+impl ConfigRule {
+    /// Returns true if this rule applies to `rel_cwd` and `command`.
+    #[must_use]
+    pub fn matches(&self, rel_cwd: &Path, command: &[OsString]) -> bool {
+        if let Some(rule_cwd) = &self.cwd
+            && !rel_cwd.starts_with(rule_cwd)
+        {
+            return false;
+        }
+        if let Some(rule_cmd) = &self.command {
+            if command.len() < rule_cmd.len() {
+                return false;
+            }
+            for (idx, pat) in rule_cmd.iter().enumerate() {
+                let raw = command[idx].as_encoded_bytes();
+                if idx == 0 {
+                    let (inv_kind, inv_norm) = normalize_program_bytes(raw);
+                    if inv_kind != self.command_prog_kind
+                        || !wildcard_match(pat.as_bytes(), &inv_norm)
+                    {
+                        return false;
+                    }
+                } else if !wildcard_match(pat.as_bytes(), raw) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    /// Short human-readable label for `--verbose` and `dejatest explain`.
+    #[must_use]
+    pub fn display_label(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(cwd) = &self.cwd {
+            parts.push(format!(
+                "cwd={}",
+                sanitize_terminal_text(&cwd.to_string_lossy())
+            ));
+        }
+        if let Some(cmd) = &self.command {
+            let formatted: Vec<String> = cmd
+                .iter()
+                .enumerate()
+                .map(|(idx, tok)| {
+                    let raw = if idx == 0
+                        && self.command_prog_kind == ProgMatchKind::Relative
+                        && !tok.contains('/')
+                    {
+                        format!("./{tok}")
+                    } else {
+                        tok.clone()
+                    };
+                    let clean = sanitize_terminal_text(&raw);
+                    if clean.is_empty() || clean.chars().any(char::is_whitespace) {
+                        format!("'{clean}'")
+                    } else {
+                        clean
+                    }
+                })
+                .collect();
+            parts.push(format!("command={}", formatted.join(" ")));
+        }
+        parts.join(" ")
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RepoConfig {
     pub env: Vec<String>,
     pub files: Vec<PathBuf>,
     pub ignore: Vec<IgnoreRule>,
     pub max_age: Option<Duration>,
-    pub scopes: BTreeMap<String, Vec<PathBuf>>,
+    pub rules: Vec<ConfigRule>,
 }
 
-impl RepoConfig {
+/// Effective configuration for a single invocation after merging top-level
+/// settings with every matching `[[rules]]` entry.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EffectiveConfig {
+    pub env: Vec<String>,
+    /// Exact positive env variable names explicitly requested by matching rules,
+    /// which override any top-level `!VAR` / `!GLOB*` exclusions.
+    pub rule_env_exact: Vec<String>,
+    pub files: Vec<PathBuf>,
+    pub ignore: Vec<IgnoreRule>,
+    pub max_age: Option<Duration>,
+    pub scope: Vec<PathBuf>,
+    pub cache_disabled_by: Vec<String>,
+    pub matched_rules: Vec<String>,
+}
+
+impl EffectiveConfig {
     /// Return wildcard patterns (`*`) and `!` exclusion rules from `env` that
     /// alter which variables are hashed into the cache key.
     #[must_use]
     pub fn env_patterns(&self) -> Vec<String> {
-        self.env
-            .iter()
-            .filter(|entry| entry.contains('*') || entry.starts_with('!'))
-            .cloned()
-            .collect()
+        env_patterns_of(&self.env)
+    }
+
+    #[must_use]
+    pub fn is_cache_disabled(&self) -> bool {
+        !self.cache_disabled_by.is_empty()
+    }
+}
+
+impl RepoConfig {
+    /// Return wildcard patterns (`*`) and `!` exclusion rules from top-level `env`.
+    #[must_use]
+    pub fn env_patterns(&self) -> Vec<String> {
+        env_patterns_of(&self.env)
+    }
+
+    /// Merge top-level settings with every matching rule for `(rel_cwd, command)`.
+    ///
+    /// List fields (`env`, `files`, `ignore`, `scope`) merge as sorted unions,
+    /// exact positive `env` names from matching rules override top-level `!`
+    /// exclusions, the shortest `max_age` wins, and any matching `cache = false`
+    /// disables caching for the invocation (skipping effective `files`/`scope`
+    /// cap checks). When `cli_scope_override` is true, combined rule `scope`
+    /// paths are ignored.
+    pub fn resolve_for_run(
+        &self,
+        rel_cwd: &Path,
+        command: &[OsString],
+        cli_scope_override: bool,
+    ) -> Result<EffectiveConfig, ConfigError> {
+        let mut env: BTreeSet<String> = self.env.iter().cloned().collect();
+        let mut rule_env_exact: BTreeSet<String> = BTreeSet::new();
+        let mut files: BTreeSet<PathBuf> = self.files.iter().cloned().collect();
+        let mut ignore: BTreeSet<IgnoreRule> = self.ignore.iter().cloned().collect();
+        let mut scope: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut max_age = self.max_age;
+        let mut matched_rules: Vec<String> = Vec::new();
+        let mut cache_disabled_by: Vec<String> = Vec::new();
+
+        for rule in &self.rules {
+            if !rule.matches(rel_cwd, command) {
+                continue;
+            }
+            let label = rule.display_label();
+            if !matched_rules.contains(&label) {
+                matched_rules.push(label.clone());
+            }
+            if rule.cache == Some(false) && !cache_disabled_by.contains(&label) {
+                cache_disabled_by.push(label);
+            }
+            for entry in &rule.env {
+                env.insert(entry.clone());
+                if !entry.starts_with('!') && !entry.contains('*') {
+                    rule_env_exact.insert(entry.clone());
+                }
+            }
+            files.extend(rule.files.iter().cloned());
+            ignore.extend(rule.ignore.iter().cloned());
+            if !cli_scope_override {
+                scope.extend(rule.scope.iter().cloned());
+            }
+            max_age = min_duration(max_age, rule.max_age);
+        }
+
+        if !cache_disabled_by.is_empty() {
+            return Ok(EffectiveConfig {
+                cache_disabled_by,
+                matched_rules,
+                ..EffectiveConfig::default()
+            });
+        }
+
+        if files.len() > MAX_EXTRA_FILES_COUNT {
+            return Err(ConfigError::InvalidField {
+                label: "config",
+                field: "rules.files",
+                value: files.len().to_string(),
+                reason: "effective config has too many `files` entries (maximum 256)",
+            });
+        }
+        if !cli_scope_override && scope.len() > MAX_PATHS_PER_SCOPE {
+            return Err(ConfigError::InvalidField {
+                label: "config",
+                field: "rules.scope",
+                value: scope.len().to_string(),
+                reason: "effective config has too many `scope` paths (maximum 256)",
+            });
+        }
+
+        Ok(EffectiveConfig {
+            env: env.into_iter().collect(),
+            rule_env_exact: rule_env_exact.into_iter().collect(),
+            files: files.into_iter().collect(),
+            ignore: ignore.into_iter().collect(),
+            max_age,
+            scope: scope.into_iter().collect(),
+            cache_disabled_by,
+            matched_rules,
+        })
+    }
+}
+
+fn env_patterns_of(env: &[String]) -> Vec<String> {
+    env.iter()
+        .filter(|entry| entry.contains('*') || entry.starts_with('!'))
+        .cloned()
+        .collect()
+}
+
+fn min_duration(a: Option<Duration>, b: Option<Duration>) -> Option<Duration> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.min(y)),
+        (Some(x), None) | (None, Some(x)) => Some(x),
+        (None, None) => None,
     }
 }
 
@@ -108,7 +327,43 @@ struct RawRepoConfig {
     #[serde(default)]
     max_age: Option<String>,
     #[serde(default)]
-    scopes: BTreeMap<String, Vec<String>>,
+    rules: Vec<RawRule>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRule {
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    command: Option<Vec<String>>,
+    #[serde(default)]
+    env: Vec<String>,
+    #[serde(default)]
+    files: Vec<String>,
+    #[serde(default)]
+    ignore: Vec<String>,
+    #[serde(default)]
+    scope: Option<Vec<String>>,
+    #[serde(default)]
+    max_age: Option<String>,
+    #[serde(default)]
+    cache: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScopeSource {
+    Cli,
+    Rule,
+}
+
+impl ScopeSource {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Cli => "--scope",
+            Self::Rule => "rule `scope`",
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -135,15 +390,15 @@ pub enum ConfigError {
         reason: &'static str,
     },
     ScopeOutsideRepo {
+        source: ScopeSource,
         raw: String,
     },
     ScopeNotFound {
+        source: ScopeSource,
         raw: String,
     },
-    UnknownNamedScope {
-        name: String,
-    },
     InvalidScope {
+        source: ScopeSource,
         raw: String,
         reason: &'static str,
     },
@@ -171,23 +426,26 @@ impl fmt::Display for ConfigError {
                 value,
                 reason,
             } => write!(f, "invalid {label} `{field}` entry `{value}`: {reason}"),
-            Self::ScopeOutsideRepo { raw } => {
-                write!(f, "invalid --scope `{raw}`: path escapes repository root")
-            }
-            Self::ScopeNotFound { raw } => {
+            Self::ScopeOutsideRepo { source, raw } => {
                 write!(
                     f,
-                    "invalid --scope `{raw}`: path does not exist in repository"
+                    "invalid {} `{raw}`: path escapes repository root",
+                    source.label()
                 )
             }
-            Self::UnknownNamedScope { name } => {
+            Self::ScopeNotFound { source, raw } => {
                 write!(
                     f,
-                    "invalid --scope `@{name}`: unknown named scope (define `[scopes]` in config or use `./@{name}` for a literal path)"
+                    "invalid {} `{raw}`: path does not exist in repository",
+                    source.label()
                 )
             }
-            Self::InvalidScope { raw, reason } => {
-                write!(f, "invalid --scope `{raw}`: {reason}")
+            Self::InvalidScope {
+                source,
+                raw,
+                reason,
+            } => {
+                write!(f, "invalid {} `{raw}`: {reason}", source.label())
             }
         }
     }
@@ -221,7 +479,7 @@ impl RepoConfig {
     /// Load and merge `<work_tree>/.dejatest.toml` and `<common_dir>/dejatest/config.toml`.
     ///
     /// Missing files are ignored; if both exist, each list field is merged as a
-    /// sorted, deduplicated union.
+    /// sorted, deduplicated union and rules from both files are combined.
     pub fn load_for_repo(work_tree: &Path, common_dir: &Path) -> Result<LoadedConfig, ConfigError> {
         let (repo_cfg, repo_digest) =
             load_single_config_file(&work_tree.join(CONFIG_FILE_NAME), CONFIG_FILE_NAME)?;
@@ -299,55 +557,35 @@ fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, Conf
         });
     }
     let ignore: BTreeSet<IgnoreRule> = repo.ignore.into_iter().chain(local.ignore).collect();
-    let max_age = match (repo.max_age, local.max_age) {
-        (Some(a), Some(b)) => Some(a.min(b)),
-        (Some(a), None) | (None, Some(a)) => Some(a),
-        (None, None) => None,
-    };
-    let mut scopes: BTreeMap<String, BTreeSet<PathBuf>> = BTreeMap::new();
-    for (name, paths) in repo.scopes.into_iter().chain(local.scopes) {
-        scopes.entry(name).or_default().extend(paths);
-    }
-    if scopes.len() > MAX_NAMED_SCOPES {
+    let max_age = min_duration(repo.max_age, local.max_age);
+    let mut rules = repo.rules;
+    rules.extend(local.rules);
+    if rules.len() > MAX_RULES {
         return Err(ConfigError::InvalidField {
             label: LOCAL_CONFIG_DISPLAY_LABEL,
-            field: "scopes",
-            value: scopes.len().to_string(),
-            reason: "merged config has too many named scopes (maximum 256)",
+            field: "rules",
+            value: rules.len().to_string(),
+            reason: "merged config has too many rules (maximum 256)",
         });
-    }
-    let mut merged_scopes = BTreeMap::new();
-    for (name, paths) in scopes {
-        if paths.len() > MAX_PATHS_PER_SCOPE {
-            return Err(ConfigError::InvalidField {
-                label: LOCAL_CONFIG_DISPLAY_LABEL,
-                field: "scopes",
-                value: name,
-                reason: "merged named scope has too many paths (maximum 256)",
-            });
-        }
-        merged_scopes.insert(name, paths.into_iter().collect());
     }
     Ok(RepoConfig {
         env: env.into_iter().collect(),
         files: files.into_iter().collect(),
         ignore: ignore.into_iter().collect(),
         max_age,
-        scopes: merged_scopes,
+        rules,
     })
 }
 
 fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoConfig, ConfigError> {
     let mut env_set = BTreeSet::new();
     for var in raw.env {
-        let norm = normalize_env_entry(&var, label)?;
-        env_set.insert(norm);
+        env_set.insert(normalize_env_entry(&var, label, "env")?);
     }
 
     let mut files_set = BTreeSet::new();
     for entry in raw.files {
-        let norm = normalize_repo_rel_file(&entry, label, "files")?;
-        files_set.insert(norm);
+        files_set.insert(normalize_repo_rel_file(&entry, label, "files")?);
     }
     if files_set.len() > MAX_EXTRA_FILES_COUNT {
         return Err(ConfigError::InvalidField {
@@ -360,56 +598,25 @@ fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoCo
 
     let mut ignore_set = BTreeSet::new();
     for pattern in raw.ignore {
-        let norm = normalize_ignore_pattern(&pattern, label)?;
-        ignore_set.insert(norm);
+        ignore_set.insert(normalize_ignore_pattern(&pattern, label, "ignore")?);
     }
 
     let max_age = match raw.max_age {
-        Some(raw_age) => Some(parse_max_age(&raw_age, label)?),
+        Some(raw_age) => Some(parse_max_age(&raw_age, label, "max_age")?),
         None => None,
     };
 
-    if raw.scopes.len() > MAX_NAMED_SCOPES {
+    if raw.rules.len() > MAX_RULES {
         return Err(ConfigError::InvalidField {
             label,
-            field: "scopes",
-            value: raw.scopes.len().to_string(),
-            reason: "too many named scopes (maximum 256)",
+            field: "rules",
+            value: raw.rules.len().to_string(),
+            reason: "too many rules (maximum 256)",
         });
     }
-    let mut scopes = BTreeMap::new();
-    for (name, raw_paths) in raw.scopes {
-        validate_scope_name(&name, label)?;
-        if raw_paths.is_empty() {
-            return Err(ConfigError::InvalidField {
-                label,
-                field: "scopes",
-                value: name,
-                reason: "named scope path list cannot be empty",
-            });
-        }
-        let mut path_set = BTreeSet::new();
-        for entry in raw_paths {
-            let norm = normalize_scope_entry(&entry, label)?;
-            if is_git_internal(&norm) {
-                return Err(ConfigError::InvalidField {
-                    label,
-                    field: "scopes",
-                    value: entry,
-                    reason: "named scope cannot include `.git`",
-                });
-            }
-            path_set.insert(norm);
-        }
-        if path_set.len() > MAX_PATHS_PER_SCOPE {
-            return Err(ConfigError::InvalidField {
-                label,
-                field: "scopes",
-                value: name,
-                reason: "named scope has too many paths (maximum 256)",
-            });
-        }
-        scopes.insert(name, path_set.into_iter().collect());
+    let mut rules = Vec::with_capacity(raw.rules.len());
+    for (idx, raw_rule) in raw.rules.into_iter().enumerate() {
+        rules.push(validate_raw_rule(raw_rule, idx + 1, label)?);
     }
 
     Ok(RepoConfig {
@@ -417,54 +624,272 @@ fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoCo
         files: files_set.into_iter().collect(),
         ignore: ignore_set.into_iter().collect(),
         max_age,
-        scopes,
+        rules,
     })
 }
 
-fn validate_scope_name(name: &str, label: &'static str) -> Result<(), ConfigError> {
-    if name.is_empty() || name.len() > 64 {
+fn validate_raw_rule(
+    raw: RawRule,
+    index: usize,
+    label: &'static str,
+) -> Result<ConfigRule, ConfigError> {
+    if raw.cwd.is_none() && raw.command.is_none() {
         return Err(ConfigError::InvalidField {
             label,
-            field: "scopes",
-            value: name.to_string(),
-            reason: "scope name must be 1 to 64 characters",
+            field: "rules",
+            value: format!("#{index}"),
+            reason: "rule must set `cwd`, `command`, or both",
         });
     }
-    if name.starts_with('@') {
+
+    let cwd = match raw.cwd {
+        Some(raw_cwd) => Some(normalize_rule_cwd(&raw_cwd, label)?),
+        None => None,
+    };
+    let (command, command_prog_kind) = match raw.command {
+        Some(raw_cmd) => {
+            let (cmd, prog_kind) = normalize_rule_command(raw_cmd, label)?;
+            (Some(cmd), prog_kind)
+        }
+        None => (None, ProgMatchKind::Bare),
+    };
+
+    let mut env_set = BTreeSet::new();
+    for var in raw.env {
+        env_set.insert(normalize_env_entry(&var, label, "rules.env")?);
+    }
+
+    let mut files_set = BTreeSet::new();
+    for entry in raw.files {
+        files_set.insert(normalize_repo_rel_file(&entry, label, "rules.files")?);
+    }
+    if files_set.len() > MAX_EXTRA_FILES_COUNT {
         return Err(ConfigError::InvalidField {
             label,
-            field: "scopes",
-            value: name.to_string(),
-            reason: "omit leading `@` in `[scopes]` (use `@name` only on `--scope`)",
+            field: "rules.files",
+            value: files_set.len().to_string(),
+            reason: "too many entries (maximum 256)",
         });
     }
-    if matches!(name, "env" | "files" | "ignore" | "max_age" | "scopes") {
+
+    let mut ignore_set = BTreeSet::new();
+    for pattern in raw.ignore {
+        ignore_set.insert(normalize_ignore_pattern(&pattern, label, "rules.ignore")?);
+    }
+
+    let scope = match raw.scope {
+        None => Vec::new(),
+        Some(raw_paths) => {
+            if raw_paths.is_empty() {
+                return Err(ConfigError::InvalidField {
+                    label,
+                    field: "rules.scope",
+                    value: format!("#{index}"),
+                    reason: "rule scope path list cannot be empty",
+                });
+            }
+            let mut path_set = BTreeSet::new();
+            for entry in raw_paths {
+                let norm = normalize_scope_entry(&entry, label)?;
+                if is_git_internal(&norm) {
+                    return Err(ConfigError::InvalidField {
+                        label,
+                        field: "rules.scope",
+                        value: entry,
+                        reason: "rule scope cannot include `.git`",
+                    });
+                }
+                path_set.insert(norm);
+            }
+            if path_set.len() > MAX_PATHS_PER_SCOPE {
+                return Err(ConfigError::InvalidField {
+                    label,
+                    field: "rules.scope",
+                    value: path_set.len().to_string(),
+                    reason: "rule scope has too many paths (maximum 256)",
+                });
+            }
+            path_set.into_iter().collect()
+        }
+    };
+
+    let max_age = match raw.max_age {
+        Some(raw_age) => Some(parse_max_age(&raw_age, label, "rules.max_age")?),
+        None => None,
+    };
+
+    Ok(ConfigRule {
+        cwd,
+        command,
+        command_prog_kind,
+        env: env_set.into_iter().collect(),
+        files: files_set.into_iter().collect(),
+        ignore: ignore_set.into_iter().collect(),
+        scope,
+        max_age,
+        cache: raw.cache,
+    })
+}
+
+fn normalize_rule_cwd(raw: &str, label: &'static str) -> Result<PathBuf, ConfigError> {
+    if raw.contains('*') {
         return Err(ConfigError::InvalidField {
             label,
-            field: "scopes",
-            value: name.to_string(),
-            reason: "reserved top-level config field; place it before `[scopes]`",
+            field: "rules.cwd",
+            value: raw.to_string(),
+            reason: "directory path cannot contain `*` (use a literal repo-relative directory)",
         });
     }
-    if !name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-    {
+    let norm = normalize_scope_entry(raw, label).map_err(|err| match err {
+        ConfigError::InvalidField { value, reason, .. } => ConfigError::InvalidField {
+            label,
+            field: "rules.cwd",
+            value,
+            reason,
+        },
+        other => other,
+    })?;
+    if norm == Path::new(".") {
         return Err(ConfigError::InvalidField {
             label,
-            field: "scopes",
-            value: name.to_string(),
-            reason: "scope name may contain only ASCII letters, digits, `-`, and `_`",
+            field: "rules.cwd",
+            value: raw.to_string(),
+            reason: "omit `cwd` to match the entire repository",
         });
     }
-    Ok(())
+    if is_git_internal(&norm) {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "rules.cwd",
+            value: raw.to_string(),
+            reason: "path cannot include `.git`",
+        });
+    }
+    Ok(norm)
+}
+
+fn normalize_rule_command(
+    raw_cmd: Vec<String>,
+    label: &'static str,
+) -> Result<(Vec<String>, ProgMatchKind), ConfigError> {
+    if raw_cmd.is_empty() {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "rules.command",
+            value: "[]".to_string(),
+            reason: "command matcher cannot be empty",
+        });
+    }
+    if raw_cmd.len() > MAX_COMMAND_TOKENS {
+        return Err(ConfigError::InvalidField {
+            label,
+            field: "rules.command",
+            value: raw_cmd.len().to_string(),
+            reason: "command matcher has too many tokens (maximum 64)",
+        });
+    }
+    let mut normalized = Vec::with_capacity(raw_cmd.len());
+    let mut prog_kind = ProgMatchKind::Bare;
+    for (idx, tok) in raw_cmd.into_iter().enumerate() {
+        if tok.contains('\0') {
+            return Err(ConfigError::InvalidField {
+                label,
+                field: "rules.command",
+                value: tok,
+                reason: "command token cannot contain NUL",
+            });
+        }
+        if tok.len() > MAX_COMMAND_TOKEN_BYTES {
+            return Err(ConfigError::InvalidField {
+                label,
+                field: "rules.command",
+                value: format!("({} bytes)", tok.len()),
+                reason: "command token exceeds maximum length of 1024 bytes",
+            });
+        }
+        let cleaned = if idx == 0 {
+            let (kind, norm_bytes) = normalize_program_bytes(tok.as_bytes());
+            let norm = String::from_utf8(norm_bytes).expect("valid UTF-8 slice");
+            if norm.is_empty() || norm == "." {
+                return Err(ConfigError::InvalidField {
+                    label,
+                    field: "rules.command",
+                    value: tok,
+                    reason: "command program cannot be empty",
+                });
+            }
+            prog_kind = kind;
+            collapse_stars(&norm)
+        } else {
+            collapse_stars(&tok)
+        };
+        normalized.push(cleaned);
+    }
+    Ok((normalized, prog_kind))
+}
+
+fn normalize_program_bytes(raw: &[u8]) -> (ProgMatchKind, Vec<u8>) {
+    if raw.starts_with(b"/") {
+        return (ProgMatchKind::Absolute, collapse_slashes(raw));
+    }
+    if raw.contains(&b'/') {
+        let mut bytes = raw;
+        while let Some(mut rest) = bytes.strip_prefix(b"./") {
+            while let Some(after) = rest.strip_prefix(b"/") {
+                rest = after;
+            }
+            if rest.is_empty() {
+                return (ProgMatchKind::Relative, Vec::new());
+            }
+            bytes = rest;
+        }
+        return (ProgMatchKind::Relative, collapse_slashes(bytes));
+    }
+    (ProgMatchKind::Bare, raw.to_vec())
+}
+
+fn collapse_slashes(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len());
+    let mut prev_slash = false;
+    for &b in raw {
+        if b == b'/' {
+            if !prev_slash {
+                out.push(b);
+            }
+            prev_slash = true;
+        } else {
+            out.push(b);
+            prev_slash = false;
+        }
+    }
+    out
+}
+
+fn collapse_stars(input: &str) -> String {
+    if !input.contains("**") {
+        return input.to_string();
+    }
+    let mut collapsed = String::with_capacity(input.len());
+    let mut prev_star = false;
+    for ch in input.chars() {
+        if ch == '*' {
+            if !prev_star {
+                collapsed.push('*');
+            }
+            prev_star = true;
+        } else {
+            collapsed.push(ch);
+            prev_star = false;
+        }
+    }
+    collapsed
 }
 
 fn normalize_scope_entry(raw: &str, label: &'static str) -> Result<PathBuf, ConfigError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(ConfigError::InvalidField {
             label,
-            field: "scopes",
+            field: "rules.scope",
             value: raw.to_string(),
             reason: "path cannot be empty or contain NUL",
         });
@@ -473,7 +898,7 @@ fn normalize_scope_entry(raw: &str, label: &'static str) -> Result<PathBuf, Conf
     if path.is_absolute() {
         return Err(ConfigError::InvalidField {
             label,
-            field: "scopes",
+            field: "rules.scope",
             value: raw.to_string(),
             reason: "path must be relative to the repository root",
         });
@@ -486,7 +911,7 @@ fn normalize_scope_entry(raw: &str, label: &'static str) -> Result<PathBuf, Conf
             Component::ParentDir => {
                 return Err(ConfigError::InvalidField {
                     label,
-                    field: "scopes",
+                    field: "rules.scope",
                     value: raw.to_string(),
                     reason: "path cannot contain `..`",
                 });
@@ -494,7 +919,7 @@ fn normalize_scope_entry(raw: &str, label: &'static str) -> Result<PathBuf, Conf
             Component::RootDir | Component::Prefix(_) => {
                 return Err(ConfigError::InvalidField {
                     label,
-                    field: "scopes",
+                    field: "rules.scope",
                     value: raw.to_string(),
                     reason: "path must be relative to the repository root",
                 });
@@ -508,11 +933,15 @@ fn normalize_scope_entry(raw: &str, label: &'static str) -> Result<PathBuf, Conf
     }
 }
 
-fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigError> {
+fn normalize_env_entry(
+    raw: &str,
+    label: &'static str,
+    field: &'static str,
+) -> Result<String, ConfigError> {
     if raw.is_empty() {
         return Err(ConfigError::InvalidField {
             label,
-            field: "env",
+            field,
             value: raw.to_string(),
             reason: "variable name or pattern cannot be empty",
         });
@@ -520,7 +949,7 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
     if raw.contains('=') || raw.contains('\0') {
         return Err(ConfigError::InvalidField {
             label,
-            field: "env",
+            field,
             value: raw.to_string(),
             reason: "variable name or pattern cannot contain `=` or NUL",
         });
@@ -532,7 +961,7 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
     if inner.is_empty() {
         return Err(ConfigError::InvalidField {
             label,
-            field: "env",
+            field,
             value: raw.to_string(),
             reason: "negated variable name or pattern cannot be empty",
         });
@@ -540,7 +969,7 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
     if inner.starts_with('!') {
         return Err(ConfigError::InvalidField {
             label,
-            field: "env",
+            field,
             value: raw.to_string(),
             reason: "entry cannot start with `!!`",
         });
@@ -548,7 +977,7 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
     if INTERNAL_CONTROL_ENV_VARS.contains(&inner) {
         return Err(ConfigError::InvalidField {
             label,
-            field: "env",
+            field,
             value: raw.to_string(),
             reason: "internal dejatest control variable cannot be configured in `env`",
         });
@@ -557,26 +986,12 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
         if inner.bytes().all(|b| b == b'*') {
             return Err(ConfigError::InvalidField {
                 label,
-                field: "env",
+                field,
                 value: raw.to_string(),
                 reason: "pattern cannot be only wildcards (use a prefix/suffix like `APP_*`)",
             });
         }
-        // Collapse repeated `*` into a single `*` so `APP_**` and `APP_*` normalize identically.
-        let mut collapsed = String::with_capacity(inner.len());
-        let mut prev_star = false;
-        for ch in inner.chars() {
-            if ch == '*' {
-                if !prev_star {
-                    collapsed.push('*');
-                }
-                prev_star = true;
-            } else {
-                collapsed.push(ch);
-                prev_star = false;
-            }
-        }
-        collapsed
+        collapse_stars(inner)
     } else {
         inner.to_string()
     };
@@ -587,10 +1002,14 @@ fn normalize_env_entry(raw: &str, label: &'static str) -> Result<String, ConfigE
     }
 }
 
-fn parse_max_age(raw: &str, label: &'static str) -> Result<Duration, ConfigError> {
+fn parse_max_age(
+    raw: &str,
+    label: &'static str,
+    field: &'static str,
+) -> Result<Duration, ConfigError> {
     let err = |reason: &'static str| ConfigError::InvalidField {
         label,
-        field: "max_age",
+        field,
         value: raw.to_string(),
         reason,
     };
@@ -685,11 +1104,15 @@ fn normalize_repo_rel_file(
     Ok(normalized)
 }
 
-fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule, ConfigError> {
+fn normalize_ignore_pattern(
+    raw: &str,
+    label: &'static str,
+    field: &'static str,
+) -> Result<IgnoreRule, ConfigError> {
     if raw.is_empty() || raw.contains('\0') {
         return Err(ConfigError::InvalidField {
             label,
-            field: "ignore",
+            field,
             value: raw.to_string(),
             reason: "pattern cannot be empty or contain NUL",
         });
@@ -701,7 +1124,7 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     if inner.is_empty() {
         return Err(ConfigError::InvalidField {
             label,
-            field: "ignore",
+            field,
             value: raw.to_string(),
             reason: "negated pattern cannot be empty",
         });
@@ -709,7 +1132,7 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     if inner.starts_with('!') {
         return Err(ConfigError::InvalidField {
             label,
-            field: "ignore",
+            field,
             value: raw.to_string(),
             reason: "pattern cannot start with `!!`",
         });
@@ -717,7 +1140,7 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     if inner.starts_with(':') {
         return Err(ConfigError::InvalidField {
             label,
-            field: "ignore",
+            field,
             value: raw.to_string(),
             reason: "pattern cannot start with `:`",
         });
@@ -725,7 +1148,7 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     if inner.starts_with('/') || Path::new(inner).is_absolute() {
         return Err(ConfigError::InvalidField {
             label,
-            field: "ignore",
+            field,
             value: raw.to_string(),
             reason: "pattern must be relative to the repository root",
         });
@@ -734,7 +1157,7 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     if trimmed.is_empty() || trimmed == "." {
         return Err(ConfigError::InvalidField {
             label,
-            field: "ignore",
+            field,
             value: raw.to_string(),
             reason: "pattern cannot target the entire repository root",
         });
@@ -742,7 +1165,7 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     if trimmed.split('/').any(|seg| seg == "..") {
         return Err(ConfigError::InvalidField {
             label,
-            field: "ignore",
+            field,
             value: raw.to_string(),
             reason: "pattern cannot contain `..`",
         });
@@ -757,22 +1180,30 @@ fn normalize_ignore_pattern(raw: &str, label: &'static str) -> Result<IgnoreRule
     Ok(IgnoreRule { negated, pattern })
 }
 
-/// Resolve and validate CLI `--scope` paths (and `@name` named scopes from
-/// `[scopes]` in config).
+/// Resolved scope paths plus any external ancestor symlink hops traversed to
+/// reach the repository (such as macOS `/var -> /private/var` or a worktree alias).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResolvedScopes {
+    pub paths: Vec<PathBuf>,
+    pub external_symlinks: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Resolve and validate CLI `--scope` paths (relative to `repo.rel_cwd`) or,
+/// when no CLI `--scope` was passed, repo-relative `rule_scopes` from matching
+/// `[[rules]]` entries.
 ///
-/// Literal relative paths resolve against `repo.rel_cwd`; named scope paths
-/// always resolve relative to `repo.work_tree`. Canonicalizes on-disk paths so
-/// intermediate symlinks (`link/../input`) and final symlinks (`link -> backend`)
-/// always hash the real in-repository target (plus the symlink entry itself when
-/// inside the repo). Validates every scope before collapsing root coverage to an
-/// empty vector.
+/// Canonicalizes on-disk paths so intermediate symlinks (`link/../input`) and
+/// final symlinks (`link -> backend`) always hash the real in-repository target
+/// (plus every traversed in-repo symlink and any external ancestor symlink
+/// mapping). Validates every scope before collapsing root coverage to an empty
+/// `paths` vector.
 pub fn resolve_scopes(
-    raw_scopes: &[OsString],
+    cli_scopes: &[OsString],
+    rule_scopes: &[PathBuf],
     repo: &GitRepo,
-    named_scopes: &BTreeMap<String, Vec<PathBuf>>,
-) -> Result<Vec<PathBuf>, ConfigError> {
-    if raw_scopes.is_empty() {
-        return Ok(Vec::new());
+) -> Result<ResolvedScopes, ConfigError> {
+    if cli_scopes.is_empty() && rule_scopes.is_empty() {
+        return Ok(ResolvedScopes::default());
     }
 
     let canonical_wt = fs::canonicalize(&repo.work_tree).map_err(|source| ConfigError::Io {
@@ -780,84 +1211,72 @@ pub fn resolve_scopes(
         source,
     })?;
     let mut scopes = BTreeSet::new();
-    let mut seen_named: BTreeSet<&str> = BTreeSet::new();
+    let mut external_symlinks = BTreeSet::new();
     let mut covers_root = false;
 
-    for raw in raw_scopes {
-        let raw_display = raw.to_string_lossy().into_owned();
-        if raw.is_empty() || raw.as_encoded_bytes().contains(&0) {
-            return Err(ConfigError::InvalidScope {
-                raw: raw_display,
-                reason: "scope path cannot be empty or contain NUL",
-            });
+    if cli_scopes.is_empty() {
+        for rel in rule_scopes {
+            let candidate = repo.work_tree.join(rel);
+            let label = rel.to_string_lossy().into_owned();
+            resolve_scope_candidate(
+                &candidate,
+                &label,
+                ScopeSource::Rule,
+                &repo.work_tree,
+                &canonical_wt,
+                &mut scopes,
+                &mut external_symlinks,
+                &mut covers_root,
+            )?;
         }
-
-        if raw.as_encoded_bytes().starts_with(b"@") {
-            let Some(raw_str) = raw.to_str() else {
-                return Err(ConfigError::InvalidScope {
-                    raw: raw_display,
-                    reason: "named scope must be valid UTF-8 (use `./@<path>` for a literal path)",
-                });
-            };
-            let name = &raw_str[1..];
-            if name.is_empty() {
-                return Err(ConfigError::InvalidScope {
-                    raw: raw_display,
-                    reason: "named scope name after `@` cannot be empty",
-                });
-            }
-            if !seen_named.insert(name) {
-                continue;
-            }
-            let Some(entries) = named_scopes.get(name) else {
-                return Err(ConfigError::UnknownNamedScope {
-                    name: name.to_string(),
-                });
-            };
-            for rel in entries {
-                let candidate = repo.work_tree.join(rel);
-                let label = format!("@{name} ({})", rel.display());
-                resolve_scope_candidate(
-                    &candidate,
-                    &label,
-                    &repo.work_tree,
-                    &canonical_wt,
-                    &mut scopes,
-                    &mut covers_root,
-                )?;
-            }
-            continue;
-        }
-
-        let path = Path::new(raw);
-        let candidate = if path.is_absolute() {
-            path.to_path_buf()
-        } else {
-            repo.work_tree.join(&repo.rel_cwd).join(path)
-        };
-        resolve_scope_candidate(
-            &candidate,
-            &raw_display,
-            &repo.work_tree,
-            &canonical_wt,
-            &mut scopes,
-            &mut covers_root,
-        )?;
-    }
-
-    if covers_root {
-        Ok(Vec::new())
     } else {
-        Ok(scopes.into_iter().collect())
+        for raw in cli_scopes {
+            let raw_display = raw.to_string_lossy().into_owned();
+            if raw.is_empty() || raw.as_encoded_bytes().contains(&0) {
+                return Err(ConfigError::InvalidScope {
+                    source: ScopeSource::Cli,
+                    raw: raw_display,
+                    reason: "scope path cannot be empty or contain NUL",
+                });
+            }
+            let path = Path::new(raw);
+            let candidate = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                repo.work_tree.join(&repo.rel_cwd).join(path)
+            };
+            resolve_scope_candidate(
+                &candidate,
+                &raw_display,
+                ScopeSource::Cli,
+                &repo.work_tree,
+                &canonical_wt,
+                &mut scopes,
+                &mut external_symlinks,
+                &mut covers_root,
+            )?;
+        }
     }
+
+    Ok(ResolvedScopes {
+        paths: if covers_root {
+            Vec::new()
+        } else {
+            scopes.into_iter().collect()
+        },
+        external_symlinks: external_symlinks.into_iter().collect(),
+    })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_scope_candidate(
     candidate: &Path,
     display_label: &str,
+    scope_source: ScopeSource,
     work_tree: &Path,
     canonical_wt: &Path,
     scopes: &mut BTreeSet<PathBuf>,
+    external_symlinks: &mut BTreeSet<(PathBuf, PathBuf)>,
     covers_root: &mut bool,
 ) -> Result<(), ConfigError> {
     if let Ok(rel) = candidate
@@ -866,6 +1285,7 @@ fn resolve_scope_candidate(
         && is_git_internal(rel)
     {
         return Err(ConfigError::InvalidScope {
+            source: scope_source,
             raw: display_label.to_string(),
             reason: "cannot scope to `.git`",
         });
@@ -880,6 +1300,7 @@ fn resolve_scope_candidate(
             ) =>
         {
             return Err(ConfigError::ScopeNotFound {
+                source: scope_source,
                 raw: display_label.to_string(),
             });
         }
@@ -895,20 +1316,30 @@ fn resolve_scope_candidate(
         .strip_prefix(canonical_wt)
         .map(Path::to_path_buf)
         .map_err(|_| ConfigError::ScopeOutsideRepo {
+            source: scope_source,
             raw: display_label.to_string(),
         })?;
 
     if is_git_internal(&resolved_rel) {
         return Err(ConfigError::InvalidScope {
+            source: scope_source,
             raw: display_label.to_string(),
             reason: "cannot scope to `.git`",
         });
     }
 
-    // Record every in-repo symlink (intermediate, final, chained, or inside a
-    // symlink target's parent path) traversed to reach `candidate`, so retargeting
-    // any symlink along the resolution invalidates the cache.
-    collect_in_repo_symlinks(candidate, display_label, work_tree, canonical_wt, scopes)?;
+    // Record every in-repo symlink traversed to reach `candidate`, allow external
+    // ancestor aliases of `canonical_wt` (recording their `(link, target)` mapping
+    // in the cache key), and reject all other external symlink hops.
+    collect_in_repo_symlinks(
+        candidate,
+        display_label,
+        scope_source,
+        work_tree,
+        canonical_wt,
+        scopes,
+        external_symlinks,
+    )?;
 
     if resolved_rel.as_os_str().is_empty() {
         *covers_root = true;
@@ -945,9 +1376,11 @@ fn push_components_front(pending: &mut VecDeque<WalkComp>, path: &Path) {
 fn collect_in_repo_symlinks(
     candidate: &Path,
     display_label: &str,
+    scope_source: ScopeSource,
     work_tree: &Path,
     canonical_wt: &Path,
     scopes: &mut BTreeSet<PathBuf>,
+    external_symlinks: &mut BTreeSet<(PathBuf, PathBuf)>,
 ) -> Result<(), ConfigError> {
     let (mut cur, tail) = if let Ok(rel) = candidate.strip_prefix(work_tree) {
         (canonical_wt.to_path_buf(), rel)
@@ -975,6 +1408,7 @@ fn collect_in_repo_symlinks(
                         .is_ok_and(|rel| !rel.as_os_str().is_empty())
                 {
                     return Err(ConfigError::InvalidScope {
+                        source: scope_source,
                         raw: display_label.to_string(),
                         reason: "cannot scope to `.git`",
                     });
@@ -987,19 +1421,27 @@ fn collect_in_repo_symlinks(
                     hops += 1;
                     if hops > MAX_SYMLINK_HOPS {
                         return Err(ConfigError::InvalidScope {
+                            source: scope_source,
                             raw: display_label.to_string(),
                             reason: "too many levels of symbolic links",
                         });
-                    }
-                    if let Ok(link_rel) = cur.strip_prefix(canonical_wt)
-                        && !link_rel.as_os_str().is_empty()
-                    {
-                        scopes.insert(link_rel.to_path_buf());
                     }
                     let target = fs::read_link(&cur).map_err(|source| ConfigError::Io {
                         path: cur.clone(),
                         source,
                     })?;
+                    if let Ok(link_rel) = cur.strip_prefix(canonical_wt) {
+                        if !link_rel.as_os_str().is_empty() {
+                            scopes.insert(link_rel.to_path_buf());
+                        }
+                    } else if fs::canonicalize(&cur).is_ok_and(|c| canonical_wt.starts_with(&c)) {
+                        external_symlinks.insert((cur.clone(), target.clone()));
+                    } else {
+                        return Err(ConfigError::ScopeOutsideRepo {
+                            source: scope_source,
+                            raw: display_label.to_string(),
+                        });
+                    }
                     if target.is_absolute() {
                         cur = PathBuf::new();
                     } else {
@@ -1297,6 +1739,10 @@ mod tests {
         }
     }
 
+    fn os_vec(args: &[&str]) -> Vec<OsString> {
+        args.iter().map(OsString::from).collect()
+    }
+
     #[test]
     fn config_parsing_validation_and_extra_file_hashing() {
         let tmp = TempDir::new("parse");
@@ -1305,7 +1751,7 @@ mod tests {
         let empty = RepoConfig::load(&tmp.0).unwrap();
         assert_eq!(empty, LoadedConfig::default());
 
-        // Valid config deduplicates, normalizes, and sorts fields.
+        // Valid config deduplicates, normalizes, and sorts fields, including `[[rules]]`.
         fs::write(
             tmp.0.join(CONFIG_FILE_NAME),
             r#"
@@ -1314,10 +1760,16 @@ files = ["./.env", "sub/local.env", ".env"]
 ignore = ["./docs/", "**/*.md", "docs/"]
 max_age = "24h"
 
-[scopes]
-elixir = ["./lib/", "mix.exs", "lib/"]
-all = ["."]
-all_slash = ["./"]
+[[rules]]
+command = ["./scripts/e2e**"]
+cache = false
+
+[[rules]]
+cwd = "./factory-mcp/"
+ignore = ["astrobot/"]
+files = ["factory-mcp/.env"]
+scope = ["./factory-mcp/", "."]
+max_age = "2h"
 "#,
         )
         .unwrap();
@@ -1350,23 +1802,28 @@ all_slash = ["./"]
             ]
         );
         assert_eq!(loaded.config.max_age, Some(Duration::from_secs(24 * 3_600)));
+        assert_eq!(loaded.config.rules.len(), 2);
         assert_eq!(
-            loaded.config.scopes.get("elixir"),
-            Some(&vec![PathBuf::from("lib"), PathBuf::from("mix.exs")])
+            loaded.config.rules[0].command,
+            Some(vec!["scripts/e2e*".to_string()])
+        );
+        assert_eq!(loaded.config.rules[0].cache, Some(false));
+        assert_eq!(
+            loaded.config.rules[1].cwd,
+            Some(PathBuf::from("factory-mcp"))
         );
         assert_eq!(
-            loaded.config.scopes.get("all"),
-            Some(&vec![PathBuf::from(".")])
-        );
-        assert_eq!(
-            loaded.config.scopes.get("all_slash"),
-            Some(&vec![PathBuf::from(".")])
+            loaded.config.rules[1].scope,
+            vec![PathBuf::from("."), PathBuf::from("factory-mcp")]
         );
 
-        // Personal local config in `<common_dir>/dejatest/config.toml` merges with repo config,
-        // including `!` ignore exceptions overriding repo-level ignore rules, literal `./!dir/`,
-        // and unioning `[scopes]`.
-        let common_dir = tmp.0.join(".git");
+        assert_local_merge_and_rules_resolution(&tmp.0);
+        assert_invalid_configs(&tmp.0);
+        assert_extra_file_hashing(&tmp.0);
+    }
+
+    fn assert_local_merge_and_rules_resolution(root: &Path) {
+        let common_dir = root.join(".git");
         fs::create_dir_all(common_dir.join("dejatest")).unwrap();
         fs::write(
             common_dir.join(LOCAL_CONFIG_REL_PATH),
@@ -1376,33 +1833,21 @@ files = [".env.local"]
 ignore = ["notes/", "./!literal/", "!./docs/fixtures/"]
 max_age = "30m"
 
-[scopes]
-elixir = ["mix.lock"]
-web = ["apps/web/"]
+[[rules]]
+cwd = "factory-mcp"
+command = ["uv", "run", "pytest"]
+env = ["UV_*"]
+max_age = "10m"
 "#,
         )
         .unwrap();
-        let merged = RepoConfig::load_for_repo(&tmp.0, &common_dir).unwrap();
+        let merged = RepoConfig::load_for_repo(root, &common_dir).unwrap();
         assert!(merged.digests.repo.is_some());
         assert!(merged.digests.local.is_some());
         assert_eq!(
-            merged.config.env,
-            vec![
-                "!APP_*_TMP",
-                "!DATASETS_LOCK",
-                "API_KEY",
-                "DATASETS_*",
-                "DB_URL",
-                "REDIS_URL",
-            ]
-        );
-        assert_eq!(
-            merged.config.files,
-            vec![
-                PathBuf::from(".env"),
-                PathBuf::from(".env.local"),
-                PathBuf::from("sub/local.env"),
-            ]
+            merged.config.max_age,
+            Some(Duration::from_secs(30 * 60)),
+            "shorter max_age must win on merge"
         );
         assert_eq!(
             merged.config.ignore,
@@ -1414,23 +1859,57 @@ web = ["apps/web/"]
                 IgnoreRule::include("docs/fixtures/**"),
             ]
         );
+        assert_eq!(merged.config.rules.len(), 3);
+
+        // Resolving inside `factory-mcp/tests/` matches both cwd-only and cwd+command rules.
+        let eff = merged
+            .config
+            .resolve_for_run(
+                Path::new("factory-mcp/tests/"),
+                &os_vec(&["uv", "run", "pytest", "-q"]),
+                false,
+            )
+            .unwrap();
+        assert!(!eff.is_cache_disabled());
+        assert_eq!(eff.max_age, Some(Duration::from_secs(10 * 60)));
+        assert!(eff.env.contains(&"UV_*".to_string()));
+        assert!(eff.files.contains(&PathBuf::from("factory-mcp/.env")));
+        assert!(eff.ignore.contains(&IgnoreRule::exclude("astrobot/**")));
         assert_eq!(
-            merged.config.max_age,
-            Some(Duration::from_secs(30 * 60)),
-            "shorter max_age must win on merge"
+            eff.matched_rules,
+            vec![
+                "cwd=factory-mcp".to_string(),
+                "cwd=factory-mcp command=uv run pytest".to_string(),
+            ]
         );
+
+        // `factory-mcp-extra/` must NOT match `cwd = "factory-mcp"`.
+        let other = merged
+            .config
+            .resolve_for_run(
+                Path::new("factory-mcp-extra/"),
+                &os_vec(&["uv", "run", "pytest"]),
+                false,
+            )
+            .unwrap();
+        assert_eq!(other.matched_rules, Vec::<String>::new());
+
+        // `./scripts/e2e.sh` and `.//scripts/e2e.sh` match `command = ["./scripts/e2e**"]`.
+        let disabled = merged
+            .config
+            .resolve_for_run(
+                Path::new(""),
+                &os_vec(&[".//scripts/e2e.sh", "--fast"]),
+                false,
+            )
+            .unwrap();
+        assert!(disabled.is_cache_disabled());
         assert_eq!(
-            merged.config.scopes.get("elixir"),
-            Some(&vec![
-                PathBuf::from("lib"),
-                PathBuf::from("mix.exs"),
-                PathBuf::from("mix.lock"),
-            ])
+            disabled.cache_disabled_by,
+            vec!["command=scripts/e2e*".to_string()]
         );
-        assert_eq!(
-            merged.config.scopes.get("web"),
-            Some(&vec![PathBuf::from("apps/web")])
-        );
+
+        assert_rule_matching_and_cap_precedence();
 
         // Merged `files` count enforces the 256-entry cap across both config files.
         let repo_many = RepoConfig {
@@ -1442,10 +1921,129 @@ web = ["apps/web/"]
             ..RepoConfig::default()
         };
         assert!(merge_configs(repo_many, local_many).is_err());
+    }
 
-        // Invalid configs (unknown field, escaping file path, pathspec magic, bad exit code) are rejected.
+    fn assert_rule_matching_and_cap_precedence() {
+        let parsed: RawRepoConfig = toml::from_str(
+            r#"
+env = ["APP_*", "!APP_LOCK"]
+
+[[rules]]
+command = ["/bin/cat"]
+ignore = ["secret/"]
+
+[[rules]]
+command = ["./*"]
+ignore = ["other/"]
+
+[[rules]]
+command = ["./test"]
+ignore = ["tests/"]
+
+[[rules]]
+command = ["test"]
+ignore = ["bare_test/"]
+
+[[rules]]
+command = ["./bin/cat"]
+ignore = ["rel_bin/"]
+
+[[rules]]
+command = ["sh"]
+env = ["APP_LOCK"]
+"#,
+        )
+        .unwrap();
+        let cfg = validate_raw_config(parsed, CONFIG_FILE_NAME).unwrap();
+
+        // `.//bin/cat` and `bin//cat` are relative paths: match `./*` and `./bin/cat`, NEVER `/bin/cat`.
+        for prog in [".//bin/cat", "bin//cat"] {
+            let rel_cat = cfg
+                .resolve_for_run(Path::new(""), &os_vec(&[prog, "a"]), false)
+                .unwrap();
+            assert_eq!(
+                rel_cat.matched_rules,
+                vec!["command=./*".to_string(), "command=bin/cat".to_string()],
+                "prog={prog}"
+            );
+        }
+
+        // Bare `cat` and `/bin/cat` never match `./*`; bare `test` matches `test` (not `./test`),
+        // and `.//test` matches `./test` (never bare `test`).
+        let bare_cat = cfg
+            .resolve_for_run(Path::new(""), &os_vec(&["cat", "a"]), false)
+            .unwrap();
+        assert_eq!(bare_cat.matched_rules, Vec::<String>::new());
+        let abs_cat = cfg
+            .resolve_for_run(Path::new(""), &os_vec(&["/bin/cat", "a"]), false)
+            .unwrap();
+        assert_eq!(abs_cat.matched_rules, vec!["command=/bin/cat".to_string()]);
+        let bare_test = cfg
+            .resolve_for_run(Path::new(""), &os_vec(&["test", "-f", "a"]), false)
+            .unwrap();
+        assert_eq!(bare_test.matched_rules, vec!["command=test".to_string()]);
+        let local_test = cfg
+            .resolve_for_run(Path::new(""), &os_vec(&[".//test"]), false)
+            .unwrap();
+        assert_eq!(
+            local_test.matched_rules,
+            vec!["command=./*".to_string(), "command=./test".to_string()]
+        );
+
+        // Rule exact positive `APP_LOCK` is recorded in `rule_env_exact` to beat global `!APP_LOCK`.
+        let sh_eff = cfg
+            .resolve_for_run(Path::new(""), &os_vec(&["sh", "-c", "true"]), false)
+            .unwrap();
+        assert_eq!(sh_eff.rule_env_exact, vec!["APP_LOCK".to_string()]);
+
+        // Effective merged scope cap (257 paths) fails without override, succeeds with CLI `--scope`
+        // override, and succeeds when another matching rule sets `cache = false`.
+        let mk_scopes = |prefix: &str, n: usize| {
+            (0..n)
+                .map(|i| PathBuf::from(format!("{prefix}_{i}")))
+                .collect()
+        };
+        let mut big = RepoConfig {
+            rules: vec![
+                ConfigRule {
+                    command: Some(vec!["pytest".into()]),
+                    scope: mk_scopes("a", 200),
+                    ..ConfigRule::default()
+                },
+                ConfigRule {
+                    command: Some(vec!["pytest".into()]),
+                    scope: mk_scopes("b", 100),
+                    ..ConfigRule::default()
+                },
+            ],
+            ..RepoConfig::default()
+        };
+        assert!(
+            big.resolve_for_run(Path::new(""), &os_vec(&["pytest"]), false)
+                .is_err()
+        );
+        assert!(
+            big.resolve_for_run(Path::new(""), &os_vec(&["pytest"]), true)
+                .is_ok()
+        );
+        big.rules.push(ConfigRule {
+            command: Some(vec!["pytest".into()]),
+            cache: Some(false),
+            ..ConfigRule::default()
+        });
+        let disabled = big
+            .resolve_for_run(Path::new(""), &os_vec(&["pytest"]), false)
+            .unwrap();
+        assert!(disabled.is_cache_disabled());
+    }
+
+    fn assert_invalid_configs(root: &Path) {
         let bad_configs = [
             ("unknown field", r#"envs = ["FOO"]"#),
+            (
+                "legacy scopes table rejected",
+                "[scopes]\nfoo = [\"lib\"]\n",
+            ),
             ("empty env", r#"env = [""]"#),
             ("env with equals", r#"env = ["A=B"]"#),
             ("wildcard-only env", r#"env = ["*"]"#),
@@ -1475,84 +2073,84 @@ web = ["apps/web/"]
             ("negative max_age", r#"max_age = "-5m""#),
             ("non-ascii max_age", r#"max_age = "24ｈ""#),
             ("excessive max_age", r#"max_age = "4000d""#),
-            ("empty scope list", "[scopes]\nempty = []\n"),
-            ("at-prefixed scope name", "[scopes]\n\"@foo\" = [\"lib\"]\n"),
-            ("reserved env scope name", "[scopes]\nenv = [\"MYVAR\"]\n"),
+            ("rule missing matcher", "[[rules]]\nignore = [\"docs/\"]\n"),
+            ("rule unknown field", "[[rules]]\ncwd = \"a\"\nbogus = 1\n"),
+            ("rule dot cwd", "[[rules]]\ncwd = \".\"\n"),
+            ("rule dot-slash cwd", "[[rules]]\ncwd = \"./\"\n"),
+            ("rule glob cwd", "[[rules]]\ncwd = \"services/*\"\n"),
+            ("rule escaping cwd", "[[rules]]\ncwd = \"../out\"\n"),
+            ("rule git cwd", "[[rules]]\ncwd = \".git/hooks\"\n"),
+            ("rule empty command", "[[rules]]\ncommand = []\n"),
+            ("rule empty program", "[[rules]]\ncommand = [\"\"]\n"),
+            ("rule dot-slash program", "[[rules]]\ncommand = [\"./\"]\n"),
             (
-                "reserved files scope name",
-                "[scopes]\nfiles = [\".env\"]\n",
+                "rule double-slash program",
+                "[[rules]]\ncommand = [\".//\"]\n",
+            ),
+            ("rule empty scope", "[[rules]]\ncwd = \"a\"\nscope = []\n"),
+            (
+                "rule escaping scope",
+                "[[rules]]\ncwd = \"a\"\nscope = [\"../outside\"]\n",
             ),
             (
-                "reserved ignore scope name",
-                "[scopes]\nignore = [\"docs/\"]\n",
-            ),
-            ("bad scope name", "[scopes]\n\"a/b\" = [\"lib\"]\n"),
-            ("escaping scope path", "[scopes]\nfoo = [\"../outside\"]\n"),
-            (
-                "git internal scope path",
-                "[scopes]\nfoo = [\".git/HEAD\"]\n",
-            ),
-            (
-                "nested git internal scope path",
-                "[scopes]\nfoo = [\"nested/.git/HEAD\"]\n",
+                "rule git scope",
+                "[[rules]]\ncwd = \"a\"\nscope = [\"nested/.git/HEAD\"]\n",
             ),
         ];
         for (label, content) in bad_configs {
-            fs::write(tmp.0.join(CONFIG_FILE_NAME), content).unwrap();
+            fs::write(root.join(CONFIG_FILE_NAME), content).unwrap();
             assert!(
-                RepoConfig::load(&tmp.0).is_err(),
+                RepoConfig::load(root).is_err(),
                 "expected config rejection for: {label}"
             );
         }
+    }
 
-        // Extra file hashing distinguishes absent, present, edited, exec bit, and symlink states,
-        // and reports missing/dangling entries.
+    fn assert_extra_file_hashing(root: &Path) {
         let files = vec![PathBuf::from(".env")];
-        let snap_absent = hash_extra_files(&tmp.0, &files).unwrap();
+        let snap_absent = hash_extra_files(root, &files).unwrap();
         let h_absent = snap_absent.digest.unwrap();
         assert_eq!(snap_absent.missing, vec![PathBuf::from(".env")]);
-        fs::write(tmp.0.join(".env"), "A=1\n").unwrap();
-        let snap_v1 = hash_extra_files(&tmp.0, &files).unwrap();
+        fs::write(root.join(".env"), "A=1\n").unwrap();
+        let snap_v1 = hash_extra_files(root, &files).unwrap();
         let h_v1 = snap_v1.digest.unwrap();
         assert_eq!(snap_v1.missing, Vec::<PathBuf>::new());
-        fs::write(tmp.0.join(".env"), "A=2\n").unwrap();
-        let h_v2 = hash_extra_files(&tmp.0, &files).unwrap().digest.unwrap();
+        fs::write(root.join(".env"), "A=2\n").unwrap();
+        let h_v2 = hash_extra_files(root, &files).unwrap().digest.unwrap();
         assert_ne!(h_absent, h_v1);
         assert_ne!(h_v1, h_v2);
 
-        // Path beneath a regular file (NotADirectory) hashes as absent rather than erroring.
-        let snap_not_dir = hash_extra_files(&tmp.0, &[PathBuf::from(".env/child")]).unwrap();
+        let snap_not_dir = hash_extra_files(root, &[PathBuf::from(".env/child")]).unwrap();
         assert!(snap_not_dir.digest.is_some());
         assert_eq!(snap_not_dir.missing, vec![PathBuf::from(".env/child")]);
 
-        // Directory in `files` is rejected.
-        fs::create_dir(tmp.0.join("dir_entry")).unwrap();
+        fs::create_dir(root.join("dir_entry")).unwrap();
         assert!(matches!(
-            hash_extra_files(&tmp.0, &[PathBuf::from("dir_entry")]),
+            hash_extra_files(root, &[PathBuf::from("dir_entry")]),
             Err(ConfigError::NotARegularFile { .. })
         ));
 
         #[cfg(unix)]
         {
             use std::os::unix::fs::{PermissionsExt, symlink};
-            fs::set_permissions(tmp.0.join(".env"), fs::Permissions::from_mode(0o644)).unwrap();
-            let h_noexec = hash_extra_files(&tmp.0, &files).unwrap().digest.unwrap();
-            fs::set_permissions(tmp.0.join(".env"), fs::Permissions::from_mode(0o755)).unwrap();
-            let h_exec = hash_extra_files(&tmp.0, &files).unwrap().digest.unwrap();
+            fs::set_permissions(root.join(".env"), fs::Permissions::from_mode(0o644)).unwrap();
+            let h_noexec = hash_extra_files(root, &files).unwrap().digest.unwrap();
+            fs::set_permissions(root.join(".env"), fs::Permissions::from_mode(0o755)).unwrap();
+            let h_exec = hash_extra_files(root, &files).unwrap().digest.unwrap();
             assert_ne!(
                 h_noexec, h_exec,
                 "execute permission must change extra file hash"
             );
 
-            fs::remove_file(tmp.0.join(".env")).unwrap();
-            symlink(tmp.0.join("missing-target"), tmp.0.join(".env")).unwrap();
-            let snap_dangling = hash_extra_files(&tmp.0, &files).unwrap();
+            fs::remove_file(root.join(".env")).unwrap();
+            symlink(root.join("missing-target"), root.join(".env")).unwrap();
+            let snap_dangling = hash_extra_files(root, &files).unwrap();
             let h_dangling = snap_dangling.digest.unwrap();
             assert_eq!(snap_dangling.missing, vec![PathBuf::from(".env")]);
             assert_ne!(h_dangling, h_absent);
 
-            fs::write(tmp.0.join("missing-target"), "A=1\n").unwrap();
-            let snap_symlink = hash_extra_files(&tmp.0, &files).unwrap();
+            fs::write(root.join("missing-target"), "A=1\n").unwrap();
+            let snap_symlink = hash_extra_files(root, &files).unwrap();
             let h_symlink_file = snap_symlink.digest.unwrap();
             assert_eq!(snap_symlink.missing, Vec::<PathBuf>::new());
             assert_ne!(h_symlink_file, h_dangling);
@@ -1576,72 +2174,54 @@ web = ["apps/web/"]
             rel_cwd: PathBuf::from("services/auth/"),
         };
 
-        // Relative from subdir resolves against rel_cwd, deduplicates, and sorts.
-        let empty_named = BTreeMap::new();
+        // Relative CLI scopes resolve against rel_cwd, deduplicate, and sort.
         let resolved = resolve_scopes(
             &[
                 OsString::from("."),
                 OsString::from("../../libs/shared"),
                 OsString::from("./"),
             ],
+            &[],
             &repo,
-            &empty_named,
         )
         .unwrap();
         assert_eq!(
-            resolved,
+            resolved.paths,
             vec![PathBuf::from("libs/shared"), PathBuf::from("services/auth")]
         );
 
-        // Named `@scope` always resolves relative to repo root even from a subdirectory,
-        // deduplicates repeated `@name` args, supports `.` (repo root), and composes with literals.
-        let mut named = BTreeMap::new();
-        named.insert(
-            "auth".to_string(),
-            vec![PathBuf::from("libs/shared"), PathBuf::from("base/input")],
-        );
-        named.insert("all".to_string(), vec![PathBuf::from(".")]);
-        let named_resolved = resolve_scopes(
-            &[
-                OsString::from("@auth"),
-                OsString::from("@auth"),
-                OsString::from("."),
-            ],
-            &repo,
-            &named,
-        )
-        .unwrap();
+        // Rule scopes resolve relative to repo root even from a subdirectory,
+        // and explicit CLI `--scope` overrides rule scopes.
+        let rule_scopes = vec![PathBuf::from("libs/shared"), PathBuf::from("base/input")];
         assert_eq!(
-            named_resolved,
-            vec![
-                PathBuf::from("base/input"),
-                PathBuf::from("libs/shared"),
-                PathBuf::from("services/auth"),
-            ]
+            resolve_scopes(&[], &rule_scopes, &repo).unwrap().paths,
+            vec![PathBuf::from("base/input"), PathBuf::from("libs/shared")]
         );
         assert_eq!(
-            resolve_scopes(&[OsString::from("@all")], &repo, &named).unwrap(),
+            resolve_scopes(&[OsString::from(".")], &rule_scopes, &repo)
+                .unwrap()
+                .paths,
+            vec![PathBuf::from("services/auth")]
+        );
+        assert_eq!(
+            resolve_scopes(&[], &[PathBuf::from(".")], &repo)
+                .unwrap()
+                .paths,
             Vec::<PathBuf>::new()
         );
-        assert!(matches!(
-            resolve_scopes(&[OsString::from("@unknown")], &repo, &named),
-            Err(ConfigError::UnknownNamedScope { .. })
-        ));
-        assert!(matches!(
-            resolve_scopes(&[OsString::from("@")], &repo, &named),
-            Err(ConfigError::InvalidScope { .. })
-        ));
 
         // Resolving to repo root collapses to full repo, but still validates later args.
         assert_eq!(
-            resolve_scopes(&[OsString::from("../..")], &repo, &empty_named).unwrap(),
+            resolve_scopes(&[OsString::from("../..")], &[], &repo)
+                .unwrap()
+                .paths,
             Vec::<PathBuf>::new()
         );
         assert!(matches!(
             resolve_scopes(
                 &[OsString::from("../.."), OsString::from("../../..")],
-                &repo,
-                &empty_named
+                &[],
+                &repo
             ),
             Err(ConfigError::ScopeOutsideRepo { .. })
         ));
@@ -1655,13 +2235,23 @@ web = ["apps/web/"]
             ("../../.git", "invalid"),
             ("../../nested/.git/HEAD", "invalid"),
         ] {
-            let err = resolve_scopes(&[OsString::from(raw)], &repo, &empty_named).unwrap_err();
+            let err = resolve_scopes(&[OsString::from(raw)], &[], &repo).unwrap_err();
             match check {
                 "outside" => assert!(matches!(err, ConfigError::ScopeOutsideRepo { .. })),
                 "missing" => assert!(matches!(err, ConfigError::ScopeNotFound { .. })),
                 _ => assert!(matches!(err, ConfigError::InvalidScope { .. })),
             }
         }
+
+        // Missing rule scope reports `rule `scope`` rather than `--scope`.
+        let rule_err = resolve_scopes(&[], &[PathBuf::from("missing_rule_path")], &repo)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            rule_err.contains("invalid rule `scope` `missing_rule_path`")
+                && !rule_err.contains("--scope"),
+            "{rule_err}"
+        );
 
         assert_dotgit_worktree_scopes(&tmp.0);
 
@@ -1680,7 +2270,9 @@ web = ["apps/web/"]
             rel_cwd: PathBuf::new(),
         };
         assert_eq!(
-            resolve_scopes(&[OsString::from("pkg")], &dotgit_repo, &BTreeMap::new()).unwrap(),
+            resolve_scopes(&[OsString::from("pkg")], &[], &dotgit_repo)
+                .unwrap()
+                .paths,
             vec![PathBuf::from("pkg")]
         );
     }
@@ -1688,7 +2280,6 @@ web = ["apps/web/"]
     #[cfg(unix)]
     fn assert_scope_symlink_rules(root: &Path, repo: GitRepo) {
         use std::os::unix::fs::symlink;
-        let empty_named = BTreeMap::new();
         let root_repo = GitRepo {
             rel_cwd: PathBuf::new(),
             ..repo
@@ -1696,12 +2287,16 @@ web = ["apps/web/"]
         symlink(root.join("base/dir"), root.join("link")).unwrap();
         // `link/../input` resolves through symlink to `base/input` and records intermediate `link`.
         assert_eq!(
-            resolve_scopes(&[OsString::from("link/../input")], &root_repo, &empty_named).unwrap(),
+            resolve_scopes(&[OsString::from("link/../input")], &[], &root_repo)
+                .unwrap()
+                .paths,
             vec![PathBuf::from("base/input"), PathBuf::from("link")]
         );
         // Direct symlink scope includes both the resolved target and the link itself.
         assert_eq!(
-            resolve_scopes(&[OsString::from("link")], &root_repo, &empty_named).unwrap(),
+            resolve_scopes(&[OsString::from("link")], &[], &root_repo)
+                .unwrap()
+                .paths,
             vec![PathBuf::from("base/dir"), PathBuf::from("link")]
         );
         // Nested symlink inside a symlink target (`active -> cur/sub`, `cur -> base`) records
@@ -1710,15 +2305,88 @@ web = ["apps/web/"]
         fs::write(root.join("base/dir/sub/f"), "ok\n").unwrap();
         symlink("base/dir", root.join("cur")).unwrap();
         symlink("cur/sub", root.join("active")).unwrap();
-        let mut sym_named = BTreeMap::new();
-        sym_named.insert("sym".to_string(), vec![PathBuf::from("active/f")]);
         assert_eq!(
-            resolve_scopes(&[OsString::from("@sym")], &root_repo, &sym_named).unwrap(),
+            resolve_scopes(&[], &[PathBuf::from("active/f")], &root_repo)
+                .unwrap()
+                .paths,
             vec![
                 PathBuf::from("active"),
                 PathBuf::from("base/dir/sub/f"),
                 PathBuf::from("cur"),
             ]
+        );
+        // A symlink chain that escapes the repository to an external symlink and
+        // returns back into the repository must be rejected so external retargeting
+        // cannot produce silent stale hits.
+        let ext_dir = TempDir::new("ext-link");
+        symlink(root.join("base/input"), ext_dir.0.join("bounce")).unwrap();
+        symlink(ext_dir.0.join("bounce"), root.join("esc_link")).unwrap();
+        assert!(matches!(
+            resolve_scopes(&[], &[PathBuf::from("esc_link")], &root_repo),
+            Err(ConfigError::ScopeOutsideRepo {
+                source: ScopeSource::Rule,
+                ..
+            })
+        ));
+        assert!(matches!(
+            resolve_scopes(
+                &[ext_dir.0.join("bounce").into_os_string()],
+                &[],
+                &root_repo
+            ),
+            Err(ConfigError::ScopeOutsideRepo {
+                source: ScopeSource::Cli,
+                ..
+            })
+        ));
+
+        assert_symlinked_parent_and_ancestor_alias();
+    }
+
+    #[cfg(unix)]
+    fn assert_symlinked_parent_and_ancestor_alias() {
+        use std::os::unix::fs::symlink;
+        // Repository behind a symlinked parent (macOS `/var -> /private/var` layout)
+        // accepts in-repo absolute symlink targets AND records external ancestor hops
+        // so retargeting an ancestor alias (`alias -> base` vs `alias -> base/r`)
+        // changes the cache key.
+        let parent = TempDir::new("sym-parent");
+        let real_repo = parent.0.join("base/r/r");
+        fs::create_dir_all(real_repo.join("r")).unwrap();
+        fs::create_dir_all(real_repo.join(".git")).unwrap();
+        fs::write(real_repo.join("f"), "root-f\n").unwrap();
+        fs::write(real_repo.join("r/f"), "nested-f\n").unwrap();
+
+        let alias = parent.0.join("alias");
+        symlink(parent.0.join("base"), &alias).unwrap();
+        symlink(alias.join("r/r/f"), real_repo.join("via_alias")).unwrap();
+
+        let sym_repo = GitRepo {
+            work_tree: alias.join("r/r"),
+            git_dir: real_repo.join(".git"),
+            common_dir: real_repo.join(".git"),
+            index_path: real_repo.join(".git/index"),
+            rel_cwd: PathBuf::new(),
+        };
+        let r1 = resolve_scopes(&[OsString::from("via_alias")], &[], &sym_repo).unwrap();
+        assert_eq!(
+            r1.paths,
+            vec![PathBuf::from("f"), PathBuf::from("via_alias")]
+        );
+        assert_ne!(r1.external_symlinks, Vec::new());
+
+        // Retarget `alias` from `base` to `base/r` (still an ancestor of `base/r/r`?
+        // Actually `base/r` is an ancestor of `base/r/r`! `via_alias` now points to `base/r/r/r/f`).
+        fs::remove_file(&alias).unwrap();
+        symlink(parent.0.join("base/r"), &alias).unwrap();
+        let real_wt_repo = GitRepo {
+            work_tree: real_repo.clone(),
+            ..sym_repo
+        };
+        let r2 = resolve_scopes(&[OsString::from("via_alias")], &[], &real_wt_repo).unwrap();
+        assert_ne!(
+            r1.external_symlinks, r2.external_symlinks,
+            "retargeting an external ancestor symlink must change external_symlinks"
         );
     }
 }

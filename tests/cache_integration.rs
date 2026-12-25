@@ -1040,24 +1040,39 @@ fn assert_miss_explanations_and_cwd_stats(wt: &Path, local_cfg: &Path) {
         "stats must separate root and subdir runs: {stats_out}"
     );
 
-    assert_named_scopes(wt, local_cfg);
+    assert_config_rules(wt, local_cfg);
 }
 
-fn assert_named_scopes(wt: &Path, local_cfg: &Path) {
+fn assert_config_rules(wt: &Path, local_cfg: &Path) {
+    fs::write(wt.join("outside.txt"), "o1\n").unwrap();
     fs::write(
         local_cfg,
-        "[scopes]\nbackend_pkg = [\"backend/\", \"app.txt\"]\n",
+        r#"
+[[rules]]
+command = ["sh", "-c", "cat backend/*"]
+scope = ["backend/", "app.txt"]
+
+[[rules]]
+cwd = "subpkg"
+ignore = ["outside.txt"]
+env = ["SUBPKG_MODE"]
+
+[[rules]]
+command = ["./run.sh", "e2e*"]
+cache = false
+"#,
     )
     .unwrap();
-    fs::write(wt.join("outside.txt"), "o1\n").unwrap();
     let cmd = ["sh", "-c", "cat backend/app.py"];
 
-    // Named scope `@backend_pkg` caches and shares key with equivalent literal `--scope` args.
-    let s1 = run_dejatest(
-        wt,
-        &["--scope", "@backend_pkg", "--", cmd[0], cmd[1], cmd[2]],
-    );
+    // Rule-matched scope caches and shares key with equivalent literal CLI `--scope` args.
+    let s1 = run_dejatest(wt, &["--verbose", "--", cmd[0], cmd[1], cmd[2]]);
     assert_eq!(s1.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&s1.stderr).contains("rule command=sh -c 'cat backend/*'"),
+        "stderr={}",
+        String::from_utf8_lossy(&s1.stderr)
+    );
     let s2 = run_dejatest(
         wt,
         &[
@@ -1066,54 +1081,172 @@ fn assert_named_scopes(wt: &Path, local_cfg: &Path) {
     );
     assert!(
         String::from_utf8_lossy(&s2.stderr).contains("dejatest: cached"),
-        "named scope and equivalent literal scopes must share cache entry"
+        "rule scope and equivalent literal CLI scopes must share cache entry"
     );
 
-    // Editing a file outside `@backend_pkg` still hits; editing an included path misses.
+    // Editing a file outside the rule scope still hits; editing an included path misses.
     fs::write(wt.join("outside.txt"), "o2\n").unwrap();
-    let s3 = run_dejatest(
-        wt,
-        &["--scope", "@backend_pkg", "--", cmd[0], cmd[1], cmd[2]],
-    );
+    let s3 = run_dejatest(wt, &["--", cmd[0], cmd[1], cmd[2]]);
     assert!(String::from_utf8_lossy(&s3.stderr).contains("dejatest: cached"));
 
-    fs::write(wt.join("app.txt"), "in-named-scope\n").unwrap();
-    let s4 = run_dejatest(
-        wt,
-        &[
-            "--verbose",
-            "--scope",
-            "@backend_pkg",
-            "--",
-            cmd[0],
-            cmd[1],
-            cmd[2],
-        ],
-    );
+    fs::write(wt.join("app.txt"), "in-rule-scope\n").unwrap();
+    let s4 = run_dejatest(wt, &["--verbose", "--", cmd[0], cmd[1], cmd[2]]);
     assert!(
         String::from_utf8_lossy(&s4.stderr).contains("dejatest: miss (tree changed: app.txt)"),
         "stderr={}",
         String::from_utf8_lossy(&s4.stderr)
     );
 
-    // Works from a subdirectory (named scope paths are always repo-relative).
-    let sub = wt.join("subpkg");
-    let s_sub = run_dejatest(&sub, &["--scope", "@backend_pkg", "--", "sh", "-c", "true"]);
-    assert_eq!(s_sub.status.code(), Some(0));
-    let s_sub_hit = run_dejatest(&sub, &["--scope", "@backend_pkg", "--", "sh", "-c", "true"]);
-    assert!(String::from_utf8_lossy(&s_sub_hit.stderr).contains("dejatest: cached"));
-
-    // Unknown `@name` falls back to uncached with helpful hint (`./@name`).
-    let bad = run_dejatest(wt, &["--scope", "@nope", "--", "sh", "-c", "echo fallback"]);
-    assert_eq!(bad.status.code(), Some(0));
-    let bad_err = String::from_utf8_lossy(&bad.stderr);
+    // Explicit CLI `--scope` overrides rule `scope`.
+    let cli_ov = run_dejatest(
+        wt,
+        &[
+            "explain",
+            "--scope",
+            "outside.txt",
+            "--",
+            cmd[0],
+            cmd[1],
+            cmd[2],
+        ],
+    );
+    let cli_ov_out = String::from_utf8_lossy(&cli_ov.stdout);
     assert!(
-        bad_err.contains("unknown named scope") && bad_err.contains("./@nope"),
-        "stderr={bad_err:?}"
+        cli_ov_out.contains("Scope:      outside.txt\n")
+            && cli_ov_out.contains("Rules:      command=sh -c 'cat backend/*'"),
+        "explain={cli_ov_out}"
     );
 
+    assert_cwd_ignore_cache_false_and_rule_symlinks(wt, local_cfg);
+    assert_env_exclusions_explain_and_nearest_pass(wt, local_cfg);
+}
+
+fn assert_cwd_ignore_cache_false_and_rule_symlinks(wt: &Path, local_cfg: &Path) {
+    // `cwd` rule applies per-directory `ignore` + `env` automatically without `--scope`.
+    let sub = wt.join("subpkg");
+    let sub1 = run_dejatest_with_env(
+        &sub,
+        &["--", "sh", "-c", "printf '%s' \"$SUBPKG_MODE\""],
+        &[("SUBPKG_MODE", "v1")],
+    );
+    assert_eq!(String::from_utf8_lossy(&sub1.stdout), "v1");
+    fs::write(wt.join("outside.txt"), "o3-ignored-for-subpkg\n").unwrap();
+    let sub2 = run_dejatest_with_env(
+        &sub,
+        &["--", "sh", "-c", "printf '%s' \"$SUBPKG_MODE\""],
+        &[("SUBPKG_MODE", "v1")],
+    );
+    assert!(
+        String::from_utf8_lossy(&sub2.stderr).contains("dejatest: cached"),
+        "cwd rule ignore must keep outside.txt edits from busting subpkg"
+    );
+    let sub3 = run_dejatest_with_env(
+        &sub,
+        &[
+            "--verbose",
+            "--",
+            "sh",
+            "-c",
+            "printf '%s' \"$SUBPKG_MODE\"",
+        ],
+        &[("SUBPKG_MODE", "v2")],
+    );
+    assert_eq!(String::from_utf8_lossy(&sub3.stdout), "v2");
+    assert!(
+        String::from_utf8_lossy(&sub3.stderr).contains("env changed: SUBPKG_MODE"),
+        "stderr={}",
+        String::from_utf8_lossy(&sub3.stderr)
+    );
+
+    // `cache = false` rule runs uncached (even with `--fresh`), works with `.//run.sh`,
+    // preserves all matched rules in `--verbose`, and is reported by `explain`.
+    fs::write(
+        local_cfg,
+        r#"
+env = ["APP_*", "!APP_LOCK"]
+
+[[rules]]
+command = ["./run.sh"]
+env = ["APP_LOCK"]
+
+[[rules]]
+command = ["./run.sh", "e2e*"]
+cache = false
+"#,
+    )
+    .unwrap();
+    let e2e_explain = run_dejatest_with_env(
+        wt,
+        &["explain", "--", ".//run.sh", "e2e-suite"],
+        &[("DEJATEST_FRESH", "1")],
+    );
+    assert_eq!(e2e_explain.status.code(), Some(0));
+    let e2e_ex_out = String::from_utf8_lossy(&e2e_explain.stdout);
+    assert!(
+        e2e_ex_out.contains("Status:     uncached (disabled by rule: command=./run.sh e2e*)")
+            && e2e_ex_out.contains("Rules:      command=./run.sh; command=./run.sh e2e*"),
+        "explain={e2e_ex_out}"
+    );
+    for _ in 0..2 {
+        let e2e = run_dejatest(
+            wt,
+            &["--verbose", "--fresh", "--", ".//run.sh", "e2e-suite"],
+        );
+        assert_eq!(e2e.status.code(), Some(0));
+        let e2e_err = String::from_utf8_lossy(&e2e.stderr);
+        assert!(
+            e2e_err.contains("dejatest: not cached (disabled by rule: command=./run.sh e2e*; rules: command=./run.sh; command=./run.sh e2e*)")
+                && !e2e_err.contains("dejatest: cached"),
+            "stderr={e2e_err:?}"
+        );
+    }
+
+    assert_rule_env_override_and_error_sanitization(wt, local_cfg);
+    assert_rule_symlinks_and_mid_run_disable(wt, local_cfg);
+}
+
+fn assert_rule_env_override_and_error_sanitization(wt: &Path, local_cfg: &Path) {
+    // Rule exact positive `APP_LOCK` overrides top-level `!APP_LOCK`.
+    let lock_script = wt.join("lock_check.sh");
+    fs::write(
+        &lock_script,
+        "#!/bin/sh\nprintf 'lock=%s\\n' \"$APP_LOCK\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&lock_script, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        local_cfg,
+        "env = [\"APP_*\", \"!APP_LOCK\"]\n[[rules]]\ncommand = [\"./lock_check.sh\"]\nenv = [\"APP_LOCK\"]\n",
+    )
+    .unwrap();
+    let l1 = run_dejatest_with_env(wt, &["--", "./lock_check.sh"], &[("APP_LOCK", "1")]);
+    assert_eq!(String::from_utf8_lossy(&l1.stdout), "lock=1\n");
+    let l2 = run_dejatest_with_env(wt, &["--", "./lock_check.sh"], &[("APP_LOCK", "2")]);
+    assert_eq!(String::from_utf8_lossy(&l2.stdout), "lock=2\n");
+    assert!(!String::from_utf8_lossy(&l2.stderr).contains("dejatest: cached"));
+
+    // Control characters in missing rule scope errors are sanitized on one stderr line
+    // and report `rule `scope`` rather than `--scope`.
+    fs::write(
+        local_cfg,
+        "[[rules]]\ncommand = [\"sh\"]\nscope = [\"nope\\n\\u001b[31m\"]\n",
+    )
+    .unwrap();
+    let bad_rule = run_dejatest(wt, &["--", "sh", "-c", "echo fallback-ok"]);
+    assert_eq!(bad_rule.status.code(), Some(0));
+    let bad_rule_err = String::from_utf8_lossy(&bad_rule.stderr);
+    assert!(
+        bad_rule_err.contains("invalid rule `scope`")
+            && !bad_rule_err.contains("--scope")
+            && !bad_rule_err.contains('\x1b')
+            && bad_rule_err.lines().count() == 1,
+        "stderr={bad_rule_err:?}"
+    );
+}
+
+fn assert_rule_symlinks_and_mid_run_disable(wt: &Path, local_cfg: &Path) {
     // Retargeting a nested symlink inside a symlink target (`selected -> active/file`,
-    // `active -> good` -> `bad`) invalidates even when both target files are in the scope.
+    // `active -> good` -> `bad`) invalidates even when both target files are in rule `scope`.
     fs::create_dir_all(wt.join("good")).unwrap();
     fs::create_dir_all(wt.join("bad")).unwrap();
     fs::write(wt.join("good/file"), "GOOD\n").unwrap();
@@ -1122,21 +1255,124 @@ fn assert_named_scopes(wt: &Path, local_cfg: &Path) {
     symlink("active/file", wt.join("selected")).unwrap();
     fs::write(
         local_cfg,
-        "[scopes]\nsym = [\"good/file\", \"bad/file\", \"selected\"]\n",
+        "[[rules]]\ncommand = [\"cat\", \"selected\"]\nscope = [\"good/file\", \"bad/file\", \"selected\"]\n",
     )
     .unwrap();
-    let sym1 = run_dejatest(wt, &["--scope", "@sym", "--", "cat", "selected"]);
+    let sym1 = run_dejatest(wt, &["--", "cat", "selected"]);
     assert_eq!(String::from_utf8_lossy(&sym1.stdout), "GOOD\n");
-    let sym1_hit = run_dejatest(wt, &["--scope", "@sym", "--", "cat", "selected"]);
+    let sym1_hit = run_dejatest(wt, &["--", "cat", "selected"]);
     assert_eq!(String::from_utf8_lossy(&sym1_hit.stdout), "GOOD\n");
     assert!(String::from_utf8_lossy(&sym1_hit.stderr).contains("dejatest: cached"));
     let _ = fs::remove_file(wt.join("active"));
     symlink("bad", wt.join("active")).unwrap();
-    let sym2 = run_dejatest(wt, &["--scope", "@sym", "--", "cat", "selected"]);
+    let sym2 = run_dejatest(wt, &["--", "cat", "selected"]);
     assert_eq!(String::from_utf8_lossy(&sym2.stdout), "BAD\n");
     assert!(!String::from_utf8_lossy(&sym2.stderr).contains("dejatest: cached"));
 
-    assert_env_exclusions_explain_and_nearest_pass(wt, local_cfg);
+    // Mid-run transition to `cache = false`: synchronize deterministically on the
+    // waiter's lock-wait notice before releasing the leader to write `cache = false`.
+    fs::write(local_cfg, "").unwrap();
+    let gate_dir = local_cfg.parent().unwrap();
+    let started = gate_dir.join("dejatest-mid-disable-started");
+    let release = gate_dir.join("dejatest-mid-disable-release");
+    let _ = fs::remove_file(&started);
+    let _ = fs::remove_file(&release);
+    let script = format!(
+        "touch '{}'; n=0; while [ ! -f '{}' ] && [ \"$n\" -lt 250 ]; do sleep 0.02; n=$((n+1)); done; printf '[[rules]]\\ncommand = [\"sh\"]\\ncache = false\\n' > '{}'; echo mid-dis",
+        started.display(),
+        release.display(),
+        local_cfg.display()
+    );
+    let wt_buf = wt.to_path_buf();
+    let script_leader = script.clone();
+    let leader = std::thread::spawn(move || {
+        run_dejatest(&wt_buf, &["--verbose", "--", "sh", "-c", &script_leader])
+    });
+    for _ in 0..200 {
+        if started.exists() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(started.exists(), "leader did not start in time");
+
+    let mut waiter_child = spawn_dejatest(wt, &["--verbose", "--", "sh", "-c", &script]);
+    let mut reader = std::io::BufReader::new(waiter_child.take_stderr());
+    let mut waiter_err = String::new();
+    let mut saw_wait = false;
+    loop {
+        let mut line = String::new();
+        let n = std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        if n == 0 {
+            break;
+        }
+        waiter_err.push_str(&line);
+        if !saw_wait && line.contains("dejatest: waiting for in-progress run") {
+            saw_wait = true;
+            fs::write(&release, "go\n").unwrap();
+        }
+    }
+    let waiter_out = waiter_child.wait_with_output();
+    let leader_out = leader.join().unwrap();
+    let _ = fs::remove_file(&started);
+    let _ = fs::remove_file(&release);
+    assert_eq!(leader_out.status.code(), Some(0));
+    assert_eq!(waiter_out.status.code(), Some(0));
+    assert!(
+        saw_wait,
+        "waiter must enter lock wait before release: {waiter_err:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&leader_out.stderr)
+            .contains("dejatest: not cached (dirty tree: <git-common-dir>/dejatest/config.toml;"),
+        "leader stderr={}",
+        String::from_utf8_lossy(&leader_out.stderr)
+    );
+    assert!(
+        waiter_err.contains("dejatest: not cached (disabled by rule: command=sh)"),
+        "waiter stderr={waiter_err:?}"
+    );
+
+    assert_external_ancestor_symlink_invalidation();
+}
+
+fn assert_external_ancestor_symlink_invalidation() {
+    // End-to-end check: retargeting an external ancestor symlink (`alias -> base`
+    // -> `alias -> base/r`) invalidates the cache key and reports `scope changed`
+    // even when both target files (`f` and `r/f`) are already in the rule scope.
+    let tmp = TempDir::new("ext-ancestor");
+    let repo = tmp.0.join("base/r/r");
+    fs::create_dir_all(repo.join("r")).unwrap();
+    run_git(&repo, &["init", "-q"]);
+    fs::write(repo.join("f"), "ROOT_F\n").unwrap();
+    fs::write(repo.join("r/f"), "NESTED_F\n").unwrap();
+    let alias = tmp.0.join("alias");
+    symlink(tmp.0.join("base"), &alias).unwrap();
+    symlink(alias.join("r/r/f"), repo.join("via")).unwrap();
+    fs::write(
+        repo.join(".dejatest.toml"),
+        "[[rules]]\ncommand = [\"cat\", \"via\"]\nscope = [\"f\", \"r/f\", \"via\"]\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let r1 = run_dejatest(&repo, &["--", "cat", "via"]);
+    assert_eq!(r1.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&r1.stdout), "ROOT_F\n");
+    let r1_hit = run_dejatest(&repo, &["--", "cat", "via"]);
+    assert!(String::from_utf8_lossy(&r1_hit.stderr).contains("dejatest: cached"));
+
+    fs::remove_file(&alias).unwrap();
+    symlink(tmp.0.join("base/r"), &alias).unwrap();
+    let r2 = run_dejatest(&repo, &["--verbose", "--", "cat", "via"]);
+    assert_eq!(r2.status.code(), Some(0));
+    assert_eq!(String::from_utf8_lossy(&r2.stdout), "NESTED_F\n");
+    let r2_err = String::from_utf8_lossy(&r2.stderr);
+    assert!(
+        r2_err.contains("dejatest: miss (scope changed)") && !r2_err.contains("dejatest: cached"),
+        "stderr={r2_err:?}"
+    );
 }
 
 fn assert_env_exclusions_explain_and_nearest_pass(wt: &Path, local_cfg: &Path) {

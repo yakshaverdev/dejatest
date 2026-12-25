@@ -8,8 +8,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use crate::config::{
-    CONFIG_FILE_NAME, ConfigDigests, LOCAL_CONFIG_DISPLAY_LABEL, RepoConfig, hash_extra_files,
-    hash_in_repo_program, resolve_scopes,
+    CONFIG_FILE_NAME, ConfigDigests, EffectiveConfig, LOCAL_CONFIG_DISPLAY_LABEL, RepoConfig,
+    hash_extra_files, hash_in_repo_program, resolve_scopes,
 };
 use crate::explain::{
     MAX_DIRTY_PATHS_DISPLAYED, format_cache_header, format_duration, format_key_context,
@@ -19,7 +19,9 @@ use crate::history::{
     LastPassWrite, build_last_pass_record, compute_last_pass_id, describe_miss_reason,
     generate_record_salt,
 };
-use crate::key::{CacheKey, CacheKeyInput, ProgramIdentity, collect_env, resolve_program_for_key};
+use crate::key::{
+    CacheKey, CacheKeyInput, ProgramIdentity, collect_env_with_overrides, resolve_program_for_key,
+};
 use crate::runner::{
     ACTIVE_ENV_VAR, DEFAULT_MAX_CAPTURE_BYTES, OutputLog, run_command, run_command_with_sinks,
 };
@@ -69,10 +71,11 @@ pub struct RunOptions {
 pub(crate) struct RunSnapshot {
     pub(crate) tree: TreeHash,
     pub(crate) missing_files: Vec<PathBuf>,
-    pub(crate) config: RepoConfig,
+    pub(crate) effective: EffectiveConfig,
     pub(crate) config_digests: ConfigDigests,
     pub(crate) extra_files_hash: Option<String>,
     pub(crate) scopes: Vec<PathBuf>,
+    pub(crate) external_scope_symlinks: Vec<(PathBuf, PathBuf)>,
     pub(crate) env_snapshot: Vec<(OsString, Option<OsString>)>,
     pub(crate) resolved_program: Option<ProgramIdentity>,
     pub(crate) program_content_hash: Option<String>,
@@ -80,10 +83,23 @@ pub(crate) struct RunSnapshot {
     pub(crate) key: CacheKey,
 }
 
+pub(crate) enum SnapshotPrep {
+    Ready(Box<RunSnapshot>),
+    DisabledByRule {
+        disabled_by: Vec<String>,
+        matched_rules: Vec<String>,
+        config_digests: ConfigDigests,
+    },
+}
+
 enum LockStep {
     Hit {
-        entry: CacheEntry,
+        entry: Box<CacheEntry>,
         key_context: String,
+    },
+    DisabledByRule {
+        disabled_by: Vec<String>,
+        matched_rules: Vec<String>,
     },
     Uncached {
         reason: Option<String>,
@@ -136,12 +152,22 @@ pub fn execute_cached(
 
     let store = CacheStore::for_common_dir(&repo.common_dir);
     let event_log = EventLog::for_common_dir(&repo.common_dir);
-    let compute_state = || compute_run_snapshot(&repo, command, cwd, &options.scopes, verbose);
+    let compute_state = || prepare_run_snapshot(&repo, command, cwd, &options.scopes, verbose);
 
     let (mut lock, snapshot, expired) = match prepare_locked_run(&store, fresh, &compute_state) {
         LockStep::Hit { entry, key_context } => {
             let ctx = verbose.then_some(key_context.as_str());
             return replay_and_log(&event_log, &repo.rel_cwd, command, &entry, ctx);
+        }
+        LockStep::DisabledByRule {
+            disabled_by,
+            matched_rules,
+        } => {
+            if verbose {
+                let msg = format_disabled_by_rule_notice(&disabled_by, &matched_rules);
+                let _ = writeln!(io::stderr(), "{msg}");
+            }
+            return run_uncached(command, cwd, None);
         }
         LockStep::Uncached {
             reason,
@@ -163,7 +189,7 @@ pub fn execute_cached(
     }
 
     let res = run_command(command, cwd)?;
-    let compute_post_state = || compute_run_snapshot(&repo, command, cwd, &options.scopes, false);
+    let compute_post_state = || prepare_run_snapshot(&repo, command, cwd, &options.scopes, false);
     let outcome = finalize_run_storage(
         &repo,
         &store,
@@ -195,29 +221,43 @@ pub fn execute_cached(
     Ok(report)
 }
 
-pub(crate) fn compute_run_snapshot(
+pub(crate) fn prepare_run_snapshot(
     repo: &GitRepo,
     command: &[OsString],
     cwd: &Path,
     raw_scopes: &[OsString],
     verbose: bool,
-) -> Result<RunSnapshot, String> {
+) -> Result<SnapshotPrep, String> {
     let loaded =
         RepoConfig::load_for_repo(&repo.work_tree, &repo.common_dir).map_err(|e| e.to_string())?;
-    let scopes =
-        resolve_scopes(raw_scopes, repo, &loaded.config.scopes).map_err(|e| e.to_string())?;
+    let effective = loaded
+        .config
+        .resolve_for_run(&repo.rel_cwd, command, !raw_scopes.is_empty())
+        .map_err(|e| e.to_string())?;
+    if effective.is_cache_disabled() {
+        return Ok(SnapshotPrep::DisabledByRule {
+            disabled_by: effective.cache_disabled_by,
+            matched_rules: effective.matched_rules,
+            config_digests: loaded.digests,
+        });
+    }
+    let resolved_scopes =
+        resolve_scopes(raw_scopes, &effective.scope, repo).map_err(|e| e.to_string())?;
+    let scopes = resolved_scopes.paths;
+    let external_scope_symlinks = resolved_scopes.external_symlinks;
     let tree = repo
-        .tree_hash_filtered(&scopes, &loaded.config.ignore)
+        .tree_hash_filtered(&scopes, &effective.ignore)
         .map_err(|e| e.to_string())?;
     let extra_files =
-        hash_extra_files(&repo.work_tree, &loaded.config.files).map_err(|e| e.to_string())?;
-    let env_snapshot = collect_env(&loaded.config.env);
+        hash_extra_files(&repo.work_tree, &effective.files).map_err(|e| e.to_string())?;
+    let env_snapshot = collect_env_with_overrides(&effective.env, &effective.rule_env_exact);
     let key_context = if verbose {
         format_key_context(
             &repo.rel_cwd,
             &scopes,
+            &effective.matched_rules,
             &env_snapshot,
-            &loaded.config.env,
+            &effective.env,
             &extra_files.missing,
         )
     } else {
@@ -226,7 +266,7 @@ pub(crate) fn compute_run_snapshot(
     let resolved_program: Option<ProgramIdentity> = command
         .first()
         .and_then(|prog| resolve_program_for_key(prog, cwd, &repo.work_tree));
-    let filtered = !scopes.is_empty() || loaded.config.ignore.iter().any(|r| !r.negated);
+    let filtered = !scopes.is_empty() || effective.ignore.iter().any(|r| !r.negated);
     let program_canonical_rel = resolved_program
         .as_ref()
         .filter(|p| filtered && p.canonical.is_relative())
@@ -235,7 +275,7 @@ pub(crate) fn compute_run_snapshot(
         Some(rel) => hash_in_repo_program(&repo.work_tree, rel).map_err(|e| e.to_string())?,
         None => None,
     };
-    let env_patterns = loaded.config.env_patterns();
+    let env_patterns = effective.env_patterns();
     let key = CacheKey::compute(CacheKeyInput {
         tree_hash: &tree,
         rel_cwd: &repo.rel_cwd,
@@ -244,23 +284,25 @@ pub(crate) fn compute_run_snapshot(
         env: env_snapshot.clone(),
         env_patterns: &env_patterns,
         scopes: &scopes,
-        ignores: &loaded.config.ignore,
+        external_scope_symlinks: &external_scope_symlinks,
+        ignores: &effective.ignore,
         extra_files_hash: extra_files.digest.as_deref(),
         program_content_hash: program_content_hash.as_deref(),
     });
-    Ok(RunSnapshot {
+    Ok(SnapshotPrep::Ready(Box::new(RunSnapshot {
         tree,
         missing_files: extra_files.missing,
-        config: loaded.config,
+        effective,
         config_digests: loaded.digests,
         extra_files_hash: extra_files.digest,
         scopes,
+        external_scope_symlinks,
         env_snapshot,
         resolved_program,
         program_content_hash,
         key_context,
         key,
-    })
+    })))
 }
 
 /// Convert a process exit code to [`ExitCode`], mapping values outside `0..=255`
@@ -297,29 +339,57 @@ pub fn execute_cached_to_exit_code(
     }
 }
 
+fn format_disabled_by_rule_notice(disabled_by: &[String], matched_rules: &[String]) -> String {
+    if matched_rules == disabled_by {
+        format!(
+            "dejatest: not cached (disabled by rule: {})",
+            disabled_by.join("; ")
+        )
+    } else {
+        format!(
+            "dejatest: not cached (disabled by rule: {}; rules: {})",
+            disabled_by.join("; "),
+            matched_rules.join("; ")
+        )
+    }
+}
+
+fn unwrap_snapshot_prep(res: Result<SnapshotPrep, String>) -> Result<Box<RunSnapshot>, LockStep> {
+    match res {
+        Ok(SnapshotPrep::Ready(s)) => Ok(s),
+        Ok(SnapshotPrep::DisabledByRule {
+            disabled_by,
+            matched_rules,
+            ..
+        }) => Err(LockStep::DisabledByRule {
+            disabled_by,
+            matched_rules,
+        }),
+        Err(err) => Err(LockStep::Uncached {
+            reason: Some(err),
+            verbose_only: false,
+        }),
+    }
+}
+
 fn prepare_locked_run(
     store: &CacheStore,
     fresh: bool,
-    compute_state: &impl Fn() -> Result<RunSnapshot, String>,
+    compute_state: &impl Fn() -> Result<SnapshotPrep, String>,
 ) -> LockStep {
-    let mut snapshot = match compute_state() {
+    let mut snapshot = match unwrap_snapshot_prep(compute_state()) {
         Ok(s) => s,
-        Err(err) => {
-            return LockStep::Uncached {
-                reason: Some(err),
-                verbose_only: false,
-            };
-        }
+        Err(step) => return step,
     };
 
     for attempt in 0..MAX_KEY_RECOMPUTE_ATTEMPTS {
         // Fast path: serve existing entry without touching the lock.
         if !fresh
             && let LoadOutcome::Hit(entry) =
-                store.load_with_status(&snapshot.key, snapshot.config.max_age)
+                store.load_with_status(&snapshot.key, snapshot.effective.max_age)
         {
             return LockStep::Hit {
-                entry,
+                entry: Box::new(entry),
                 key_context: snapshot.key_context,
             };
         }
@@ -339,14 +409,11 @@ fn prepare_locked_run(
         if waited {
             // Re-hash and re-resolve config, files, and executable identity after
             // waiting in case inputs changed while blocked on another agent's run.
-            let next_snapshot = match compute_state() {
+            let next_snapshot = match unwrap_snapshot_prep(compute_state()) {
                 Ok(s) => s,
-                Err(err) => {
+                Err(step) => {
                     drop(lock);
-                    return LockStep::Uncached {
-                        reason: Some(err),
-                        verbose_only: false,
-                    };
+                    return step;
                 }
             };
             if next_snapshot.key != snapshot.key {
@@ -367,11 +434,11 @@ fn prepare_locked_run(
         let expired = if fresh {
             None
         } else {
-            match store.load_with_status(&snapshot.key, snapshot.config.max_age) {
+            match store.load_with_status(&snapshot.key, snapshot.effective.max_age) {
                 LoadOutcome::Hit(entry) => {
                     drop(lock);
                     return LockStep::Hit {
-                        entry,
+                        entry: Box::new(entry),
                         key_context: snapshot.key_context,
                     };
                 }
@@ -402,7 +469,7 @@ fn prepare_locked_run(
 
         return LockStep::Run {
             lock,
-            snapshot: Box::new(snapshot),
+            snapshot,
             expired,
         };
     }
@@ -496,7 +563,7 @@ fn finalize_run_storage(
     store: &CacheStore,
     command: &[OsString],
     snapshot: &RunSnapshot,
-    compute_state: &impl Fn() -> Result<RunSnapshot, String>,
+    compute_state: &impl Fn() -> Result<SnapshotPrep, String>,
     fresh: bool,
     verbose: bool,
     exit_code: i32,
@@ -542,9 +609,11 @@ fn finalize_run_storage(
     // identity, config, tree, and extra files) so any mid-run mutation prevents
     // storing a mismatched result.
     let after_res = compute_state();
-    let unchanged = after_res.as_ref().is_ok_and(|after| {
-        after.key == snapshot.key && after.config_digests == snapshot.config_digests
-    });
+    let unchanged = matches!(
+        &after_res,
+        Ok(SnapshotPrep::Ready(after))
+            if after.key == snapshot.key && after.config_digests == snapshot.config_digests
+    );
 
     if unchanged {
         let entry = CacheEntry::from_run(&snapshot.tree, exit_code, duration, output);
@@ -599,10 +668,24 @@ fn finalize_run_storage(
 fn describe_dirty_inputs(
     repo: &GitRepo,
     before: &RunSnapshot,
-    after_res: &Result<RunSnapshot, String>,
+    after_res: &Result<SnapshotPrep, String>,
 ) -> String {
     let after = match after_res {
-        Ok(s) => s,
+        Ok(SnapshotPrep::Ready(s)) => s,
+        Ok(SnapshotPrep::DisabledByRule { config_digests, .. }) => {
+            let mut changed = Vec::new();
+            if config_digests.repo != before.config_digests.repo {
+                changed.push(CONFIG_FILE_NAME);
+            }
+            if config_digests.local != before.config_digests.local {
+                changed.push(LOCAL_CONFIG_DISPLAY_LABEL);
+            }
+            return if changed.is_empty() {
+                "disabled by rule during run".into()
+            } else {
+                format!("dirty tree: {}", changed.join(", "))
+            };
+        }
         Err(err) => return format!("dirty inputs: {}", sanitize_terminal_text(err)),
     };
 
@@ -637,7 +720,9 @@ fn describe_dirty_inputs(
     if after.extra_files_hash != before.extra_files_hash {
         push_item("configured files");
     }
-    if after.scopes != before.scopes {
+    if after.scopes != before.scopes
+        || after.external_scope_symlinks != before.external_scope_symlinks
+    {
         push_item("scope target");
     }
     if items.is_empty() {
@@ -657,7 +742,11 @@ fn run_uncached(
     reason: Option<&str>,
 ) -> Result<CachedRunReport, CacheError> {
     if let Some(reason) = reason {
-        let _ = writeln!(io::stderr(), "dejatest: running uncached ({reason})");
+        let _ = writeln!(
+            io::stderr(),
+            "dejatest: running uncached ({})",
+            sanitize_terminal_text(reason)
+        );
     }
     let res = run_command_with_sinks(command, cwd, 0, io::stdout(), io::stderr())?;
     let outcome = if res.interrupted {

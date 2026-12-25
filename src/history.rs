@@ -142,7 +142,7 @@ pub(crate) fn compute_last_pass_id(rel_cwd: &Path, command: &[OsString]) -> Stri
 pub(crate) fn build_last_pass_record(snapshot: &RunSnapshot, salt: &str) -> LastPassRecord {
     let (env_hashes, raw_env_digest) = hash_env_with_salt(&snapshot.env_snapshot, salt);
 
-    let env_patterns = snapshot.config.env_patterns();
+    let env_patterns = snapshot.effective.env_patterns();
     let mut pat_hasher = Sha256::new();
     for p in &env_patterns {
         update_hash_bytes(&mut pat_hasher, p.as_bytes());
@@ -152,9 +152,13 @@ pub(crate) fn build_last_pass_record(snapshot: &RunSnapshot, salt: &str) -> Last
     for s in &snapshot.scopes {
         update_hash_bytes(&mut scope_hasher, s.as_os_str().as_encoded_bytes());
     }
+    for (link, target) in &snapshot.external_scope_symlinks {
+        update_hash_bytes(&mut scope_hasher, link.as_os_str().as_encoded_bytes());
+        update_hash_bytes(&mut scope_hasher, target.as_os_str().as_encoded_bytes());
+    }
 
     let mut ignore_hasher = Sha256::new();
-    for ig in &snapshot.config.ignore {
+    for ig in &snapshot.effective.ignore {
         ignore_hasher.update([u8::from(ig.negated)]);
         update_hash_bytes(&mut ignore_hasher, ig.pattern.as_bytes());
     }

@@ -728,6 +728,7 @@ mod tests {
             env: vec![],
             env_patterns: &[],
             scopes: &[],
+            external_scope_symlinks: &[],
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,

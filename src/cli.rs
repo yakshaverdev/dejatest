@@ -20,8 +20,8 @@ pub struct Cli {
     #[arg(short = 'v', long)]
     pub verbose: bool,
 
-    /// Limit the working-tree hash to specific path(s) or `@name` from `[scopes]` (repeatable)
-    #[arg(long = "scope", value_name = "PATH|@NAME")]
+    /// Limit the working-tree hash to specific path(s) (repeatable; overrides rule `scope`)
+    #[arg(long = "scope", value_name = "PATH")]
     pub scopes: Vec<OsString>,
 
     /// Test command and arguments to execute (after `--`)
@@ -42,8 +42,8 @@ pub enum Command {
     },
     /// Explain whether a command would hit or miss the cache without running it
     Explain {
-        /// Limit the working-tree hash to specific path(s) or `@name` from `[scopes]` (repeatable)
-        #[arg(long = "scope", value_name = "PATH|@NAME")]
+        /// Limit the working-tree hash to specific path(s) (repeatable; overrides rule `scope`)
+        #[arg(long = "scope", value_name = "PATH")]
         scopes: Vec<OsString>,
 
         /// Test command and arguments to inspect (after `--`)
@@ -190,9 +190,9 @@ mod tests {
             ),
             (
                 "explain subcommand with scope",
-                &["dejatest", "explain", "--scope", "@backend", "--", "pytest"],
+                &["dejatest", "explain", "--scope", "backend", "--", "pytest"],
                 Action::Explain {
-                    scopes: os_vec(&["@backend"]),
+                    scopes: os_vec(&["backend"]),
                     command: os_vec(&["pytest"]),
                 },
             ),
