@@ -10,7 +10,8 @@ use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 use crate::git::{GitRepo, sanitize_terminal_text};
-use crate::key::{INTERNAL_CONTROL_ENV_VARS, wildcard_match};
+use crate::key::{is_internal_control_env, wildcard_match};
+use crate::remote::{RawRemoteConfig, RemoteConfig, merge_remote_configs, validate_raw_remote};
 
 /// Optional committed repository configuration file at the git worktree root.
 pub const CONFIG_FILE_NAME: &str = ".dejatest.toml";
@@ -85,6 +86,7 @@ pub struct ConfigRule {
     pub scope: Vec<PathBuf>,
     pub max_age: Option<Duration>,
     pub cache: Option<bool>,
+    pub remote: Option<bool>,
 }
 
 impl ConfigRule {
@@ -160,6 +162,7 @@ pub struct RepoConfig {
     pub files: Vec<PathBuf>,
     pub ignore: Vec<IgnoreRule>,
     pub max_age: Option<Duration>,
+    pub remote: RemoteConfig,
     pub rules: Vec<ConfigRule>,
 }
 
@@ -176,6 +179,7 @@ pub struct EffectiveConfig {
     pub max_age: Option<Duration>,
     pub scope: Vec<PathBuf>,
     pub cache_disabled_by: Vec<String>,
+    pub remote_disabled_by: Vec<String>,
     pub matched_rules: Vec<String>,
 }
 
@@ -190,6 +194,11 @@ impl EffectiveConfig {
     #[must_use]
     pub fn is_cache_disabled(&self) -> bool {
         !self.cache_disabled_by.is_empty()
+    }
+
+    #[must_use]
+    pub fn is_remote_disabled(&self) -> bool {
+        !self.remote_disabled_by.is_empty()
     }
 }
 
@@ -222,6 +231,7 @@ impl RepoConfig {
         let mut max_age = self.max_age;
         let mut matched_rules: Vec<String> = Vec::new();
         let mut cache_disabled_by: Vec<String> = Vec::new();
+        let mut remote_disabled_by: Vec<String> = Vec::new();
 
         for rule in &self.rules {
             if !rule.matches(rel_cwd, command) {
@@ -232,7 +242,10 @@ impl RepoConfig {
                 matched_rules.push(label.clone());
             }
             if rule.cache == Some(false) && !cache_disabled_by.contains(&label) {
-                cache_disabled_by.push(label);
+                cache_disabled_by.push(label.clone());
+            }
+            if rule.remote == Some(false) && !remote_disabled_by.contains(&label) {
+                remote_disabled_by.push(label);
             }
             for entry in &rule.env {
                 env.insert(entry.clone());
@@ -251,6 +264,7 @@ impl RepoConfig {
         if !cache_disabled_by.is_empty() {
             return Ok(EffectiveConfig {
                 cache_disabled_by,
+                remote_disabled_by,
                 matched_rules,
                 ..EffectiveConfig::default()
             });
@@ -281,6 +295,7 @@ impl RepoConfig {
             max_age,
             scope: scope.into_iter().collect(),
             cache_disabled_by,
+            remote_disabled_by,
             matched_rules,
         })
     }
@@ -327,6 +342,8 @@ struct RawRepoConfig {
     #[serde(default)]
     max_age: Option<String>,
     #[serde(default)]
+    remote: RawRemoteConfig,
+    #[serde(default)]
     rules: Vec<RawRule>,
 }
 
@@ -349,6 +366,8 @@ struct RawRule {
     max_age: Option<String>,
     #[serde(default)]
     cache: Option<bool>,
+    #[serde(default)]
+    remote: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -537,12 +556,44 @@ fn load_single_config_file(
         label,
         detail: format!("file is not valid UTF-8: {err}"),
     })?;
-    let raw: RawRepoConfig = toml::from_str(&text).map_err(|err| ConfigError::Parse {
-        label,
-        detail: err.to_string(),
+    let raw: RawRepoConfig = toml::from_str(&text).map_err(|err| {
+        // Never echo raw TOML source lines or rejected string values (which
+        // could contain accidentally pasted credentials).
+        let safe_msg = sanitize_toml_error_message(err.message());
+        let detail = if let Some(span) = err.span() {
+            let line = text[..span.start.min(text.len())]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count()
+                + 1;
+            format!("line {line}: {safe_msg}")
+        } else {
+            safe_msg
+        };
+        ConfigError::Parse { label, detail }
     })?;
     let config = validate_raw_config(raw, label)?;
     Ok((config, raw_sha256))
+}
+
+fn sanitize_toml_error_message(msg: &str) -> String {
+    if let Some(start) = msg.find("invalid type: ")
+        && let Some(exp_idx) = msg.rfind(", expected ")
+        && exp_idx > start + "invalid type: ".len()
+    {
+        let mut out = String::with_capacity(msg.len());
+        out.push_str(&msg[..start]);
+        out.push_str("invalid type: <redacted>");
+        out.push_str(&msg[exp_idx..]);
+        if !out.contains('"') && !out.contains('\'') {
+            return out;
+        }
+    }
+    if msg.contains('"') || msg.contains('\'') {
+        "invalid TOML syntax or field value".to_string()
+    } else {
+        msg.to_string()
+    }
 }
 
 fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, ConfigError> {
@@ -558,6 +609,7 @@ fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, Conf
     }
     let ignore: BTreeSet<IgnoreRule> = repo.ignore.into_iter().chain(local.ignore).collect();
     let max_age = min_duration(repo.max_age, local.max_age);
+    let remote = merge_remote_configs(repo.remote, local.remote);
     let mut rules = repo.rules;
     rules.extend(local.rules);
     if rules.len() > MAX_RULES {
@@ -573,6 +625,7 @@ fn merge_configs(repo: RepoConfig, local: RepoConfig) -> Result<RepoConfig, Conf
         files: files.into_iter().collect(),
         ignore: ignore.into_iter().collect(),
         max_age,
+        remote,
         rules,
     })
 }
@@ -606,6 +659,8 @@ fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoCo
         None => None,
     };
 
+    let remote = validate_raw_remote(raw.remote, label)?;
+
     if raw.rules.len() > MAX_RULES {
         return Err(ConfigError::InvalidField {
             label,
@@ -624,6 +679,7 @@ fn validate_raw_config(raw: RawRepoConfig, label: &'static str) -> Result<RepoCo
         files: files_set.into_iter().collect(),
         ignore: ignore_set.into_iter().collect(),
         max_age,
+        remote,
         rules,
     })
 }
@@ -728,6 +784,7 @@ fn validate_raw_rule(
         scope,
         max_age,
         cache: raw.cache,
+        remote: raw.remote,
     })
 }
 
@@ -974,7 +1031,7 @@ fn normalize_env_entry(
             reason: "entry cannot start with `!!`",
         });
     }
-    if INTERNAL_CONTROL_ENV_VARS.contains(&inner) {
+    if is_internal_control_env(inner.as_bytes()) {
         return Err(ConfigError::InvalidField {
             label,
             field,
@@ -1751,7 +1808,7 @@ mod tests {
         let empty = RepoConfig::load(&tmp.0).unwrap();
         assert_eq!(empty, LoadedConfig::default());
 
-        // Valid config deduplicates, normalizes, and sorts fields, including `[[rules]]`.
+        // Valid config deduplicates, normalizes, and sorts fields, including `[remote]` and `[[rules]]`.
         fs::write(
             tmp.0.join(CONFIG_FILE_NAME),
             r#"
@@ -1760,22 +1817,42 @@ files = ["./.env", "sub/local.env", ".env"]
 ignore = ["./docs/", "**/*.md", "docs/"]
 max_age = "24h"
 
+[remote]
+url = "s3://team-cache/my-repo/"
+endpoint = "https://acct.r2.cloudflarestorage.com/"
+region = "auto"
+mode = "read"
+tag = "ubuntu-24.04"
+
 [[rules]]
 command = ["./scripts/e2e**"]
 cache = false
 
 [[rules]]
-cwd = "./factory-mcp/"
-ignore = ["astrobot/"]
-files = ["factory-mcp/.env"]
-scope = ["./factory-mcp/", "."]
+cwd = "./services/api/"
+ignore = ["services/worker/"]
+files = ["services/api/.env"]
+scope = ["./services/api/", "."]
 max_age = "2h"
+remote = false
 "#,
         )
         .unwrap();
         let loaded = RepoConfig::load(&tmp.0).unwrap();
         assert!(loaded.digests.repo.is_some());
         assert!(loaded.digests.local.is_none());
+        assert_eq!(loaded.config.remote.bucket.as_deref(), Some("team-cache"));
+        assert_eq!(loaded.config.remote.prefix, "my-repo");
+        assert_eq!(
+            loaded.config.remote.endpoint.as_deref(),
+            Some("https://acct.r2.cloudflarestorage.com")
+        );
+        assert_eq!(loaded.config.remote.region.as_deref(), Some("auto"));
+        assert_eq!(
+            loaded.config.remote.mode,
+            Some(crate::remote::RemoteMode::Read)
+        );
+        assert_eq!(loaded.config.remote.tag.as_deref(), Some("ubuntu-24.04"));
         assert_eq!(
             loaded.config.env,
             vec![
@@ -1810,12 +1887,13 @@ max_age = "2h"
         assert_eq!(loaded.config.rules[0].cache, Some(false));
         assert_eq!(
             loaded.config.rules[1].cwd,
-            Some(PathBuf::from("factory-mcp"))
+            Some(PathBuf::from("services/api"))
         );
         assert_eq!(
             loaded.config.rules[1].scope,
-            vec![PathBuf::from("."), PathBuf::from("factory-mcp")]
+            vec![PathBuf::from("."), PathBuf::from("services/api")]
         );
+        assert_eq!(loaded.config.rules[1].remote, Some(false));
 
         assert_local_merge_and_rules_resolution(&tmp.0);
         assert_invalid_configs(&tmp.0);
@@ -1833,8 +1911,11 @@ files = [".env.local"]
 ignore = ["notes/", "./!literal/", "!./docs/fixtures/"]
 max_age = "30m"
 
+[remote]
+mode = "read-write"
+
 [[rules]]
-cwd = "factory-mcp"
+cwd = "services/api"
 command = ["uv", "run", "pytest"]
 env = ["UV_*"]
 max_age = "10m"
@@ -1844,6 +1925,11 @@ max_age = "10m"
         let merged = RepoConfig::load_for_repo(root, &common_dir).unwrap();
         assert!(merged.digests.repo.is_some());
         assert!(merged.digests.local.is_some());
+        assert_eq!(
+            merged.config.remote.mode,
+            Some(crate::remote::RemoteMode::ReadWrite)
+        );
+        assert_eq!(merged.config.remote.bucket.as_deref(), Some("team-cache"));
         assert_eq!(
             merged.config.max_age,
             Some(Duration::from_secs(30 * 60)),
@@ -1861,33 +1947,38 @@ max_age = "10m"
         );
         assert_eq!(merged.config.rules.len(), 3);
 
-        // Resolving inside `factory-mcp/tests/` matches both cwd-only and cwd+command rules.
+        // Resolving inside `services/api/tests/` matches both cwd-only and cwd+command rules.
         let eff = merged
             .config
             .resolve_for_run(
-                Path::new("factory-mcp/tests/"),
+                Path::new("services/api/tests/"),
                 &os_vec(&["uv", "run", "pytest", "-q"]),
                 false,
             )
             .unwrap();
         assert!(!eff.is_cache_disabled());
+        assert!(eff.is_remote_disabled());
+        assert_eq!(eff.remote_disabled_by, vec!["cwd=services/api".to_string()]);
         assert_eq!(eff.max_age, Some(Duration::from_secs(10 * 60)));
         assert!(eff.env.contains(&"UV_*".to_string()));
-        assert!(eff.files.contains(&PathBuf::from("factory-mcp/.env")));
-        assert!(eff.ignore.contains(&IgnoreRule::exclude("astrobot/**")));
+        assert!(eff.files.contains(&PathBuf::from("services/api/.env")));
+        assert!(
+            eff.ignore
+                .contains(&IgnoreRule::exclude("services/worker/**"))
+        );
         assert_eq!(
             eff.matched_rules,
             vec![
-                "cwd=factory-mcp".to_string(),
-                "cwd=factory-mcp command=uv run pytest".to_string(),
+                "cwd=services/api".to_string(),
+                "cwd=services/api command=uv run pytest".to_string(),
             ]
         );
 
-        // `factory-mcp-extra/` must NOT match `cwd = "factory-mcp"`.
+        // `services/api-extra/` must NOT match `cwd = "services/api"`.
         let other = merged
             .config
             .resolve_for_run(
-                Path::new("factory-mcp-extra/"),
+                Path::new("services/api-extra/"),
                 &os_vec(&["uv", "run", "pytest"]),
                 false,
             )
@@ -2056,6 +2147,30 @@ env = ["APP_LOCK"]
                 "negated internal control env",
                 r#"env = ["!DEJATEST_VERBOSE"]"#,
             ),
+            (
+                "internal remote secret env",
+                r#"env = ["DEJATEST_S3_SECRET_ACCESS_KEY"]"#,
+            ),
+            (
+                "internal remote signing env",
+                r#"env = ["DEJATEST_REMOTE_SIGNING_KEY"]"#,
+            ),
+            (
+                "remote secret in toml rejected",
+                "[remote]\nurl = \"s3://my-bucket\"\nsecret_access_key = \"nope\"\n",
+            ),
+            (
+                "remote http non-loopback rejected",
+                "[remote]\nurl = \"s3://my-bucket\"\nendpoint = \"http://r2.example.com\"\n",
+            ),
+            (
+                "remote bad mode rejected",
+                "[remote]\nurl = \"s3://my-bucket\"\nmode = \"write\"\n",
+            ),
+            (
+                "remote bad url scheme rejected",
+                "[remote]\nurl = \"https://my-bucket\"\n",
+            ),
             ("escaping file", r#"files = ["../secret"]"#),
             ("absolute file", r#"files = ["/etc/passwd"]"#),
             ("dot file", r#"files = ["."]"#),
@@ -2102,6 +2217,47 @@ env = ["APP_LOCK"]
             assert!(
                 RepoConfig::load(root).is_err(),
                 "expected config rejection for: {label}"
+            );
+        }
+
+        // Rejected secrets in TOML or endpoint URLs must never appear in error text.
+        for (case, content, needle) in [
+            (
+                "forbidden secret field",
+                "[remote]\nurl = \"s3://my-bucket\"\nsecret_access_key = \"SUPERSECRET_VAL\"\n",
+                "SUPERSECRET_VAL",
+            ),
+            (
+                "endpoint with userinfo",
+                "[remote]\nurl = \"s3://my-bucket\"\nendpoint = \"https://user:HUNTER2@r2.example.com\"\n",
+                "HUNTER2",
+            ),
+            (
+                "type mismatch on remote table",
+                "remote = \"s3://user:HUNTER2@bucket\"\n",
+                "HUNTER2",
+            ),
+            (
+                "type mismatch on rule remote bool",
+                "[[rules]]\ncwd = \"a\"\nremote = \"SUPERSECRET_VAL\"\n",
+                "SUPERSECRET_VAL",
+            ),
+            (
+                "type mismatch numeric scalar",
+                "[remote]\nmode = 1234567890\n",
+                "1234567890",
+            ),
+            (
+                "unterminated string syntax error",
+                "remote = \"SECRET_SYNTAX",
+                "SECRET_SYNTAX",
+            ),
+        ] {
+            fs::write(root.join(CONFIG_FILE_NAME), content).unwrap();
+            let err_text = RepoConfig::load(root).unwrap_err().to_string();
+            assert!(
+                !err_text.contains(needle),
+                "config error for `{case}` must not echo `{needle}`: {err_text}"
             );
         }
     }

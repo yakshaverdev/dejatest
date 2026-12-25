@@ -343,10 +343,12 @@ where
     cmd.args(args)
         .current_dir(cwd)
         .env(ACTIVE_ENV_VAR, "1")
-        .env_remove(crate::cache::VERBOSE_ENV_VAR)
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for var in crate::key::CHILD_STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
 
     #[cfg(unix)]
     if use_own_pgrp {

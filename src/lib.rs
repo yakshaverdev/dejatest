@@ -5,6 +5,7 @@ pub mod explain;
 pub mod git;
 pub mod history;
 pub mod key;
+pub mod remote;
 pub mod runner;
 pub mod stats;
 pub mod store;

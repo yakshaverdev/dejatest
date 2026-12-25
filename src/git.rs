@@ -199,7 +199,7 @@ impl GitRepo {
                 .join(cwd)
         };
 
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         for var in GIT_REPO_ENV_VARS {
             cmd.env_remove(var);
         }
@@ -247,7 +247,7 @@ impl GitRepo {
                 .join(cwd)
         };
 
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         // Strip inherited GIT_* vars so hooks in linked worktrees (which set
         // GIT_DIR without GIT_WORK_TREE) still discover the real worktree root.
         for var in GIT_REPO_ENV_VARS {
@@ -478,7 +478,7 @@ impl GitRepo {
             });
         }
 
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         for var in GIT_REPO_ENV_VARS.iter().chain(GIT_PATHSPEC_ENV_VARS) {
             cmd.env_remove(var);
         }
@@ -642,7 +642,7 @@ impl GitRepo {
     }
 
     fn is_sparse_checkout(&self) -> Result<bool, GitError> {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         for var in GIT_REPO_ENV_VARS {
             cmd.env_remove(var);
         }
@@ -675,7 +675,7 @@ impl GitRepo {
     }
 
     fn has_promisor_remote(&self) -> bool {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         for var in GIT_REPO_ENV_VARS {
             cmd.env_remove(var);
         }
@@ -772,7 +772,7 @@ impl GitRepo {
     }
 
     fn git_with_temp_index(&self, temp_index: &Path) -> Command {
-        let mut cmd = Command::new("git");
+        let mut cmd = git_command();
         for var in GIT_REPO_ENV_VARS.iter().chain(GIT_PATHSPEC_ENV_VARS) {
             cmd.env_remove(var);
         }
@@ -792,10 +792,18 @@ impl GitRepo {
     }
 }
 
+fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for var in crate::key::CHILD_STRIPPED_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
 fn git_supports_no_lazy_fetch() -> bool {
     static SUPPORTS: OnceLock<bool> = OnceLock::new();
     *SUPPORTS.get_or_init(|| {
-        Command::new("git")
+        git_command()
             .args(["--no-lazy-fetch", "--version"])
             .env("LC_ALL", "C")
             .stdin(Stdio::null())

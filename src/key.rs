@@ -11,13 +11,41 @@ use crate::config::IgnoreRule;
 use crate::git::TreeHash;
 
 const KEY_VERSION: &[u8] = b"dejatest-key-v6";
+const REMOTE_KEY_VERSION: &[u8] = b"dejatest-remote-v1";
 
 pub(crate) const INTERNAL_CONTROL_ENV_VARS: &[&str] = &[
     "DEJATEST_ACTIVE",
     "DEJATEST_DISABLE",
     "DEJATEST_FRESH",
     "DEJATEST_VERBOSE",
+    "DEJATEST_REMOTE_URL",
+    "DEJATEST_REMOTE_MODE",
+    "DEJATEST_REMOTE_TAG",
+    "DEJATEST_REMOTE_SIGNING_KEY",
+    "DEJATEST_S3_ENDPOINT",
+    "DEJATEST_S3_REGION",
+    "DEJATEST_S3_ACCESS_KEY_ID",
+    "DEJATEST_S3_SECRET_ACCESS_KEY",
+    "DEJATEST_S3_SESSION_TOKEN",
 ];
+
+/// Internal control and secret environment variables stripped from every child
+/// test process spawned by `dejatest`.
+pub(crate) const CHILD_STRIPPED_ENV_VARS: &[&str] = &[
+    "DEJATEST_VERBOSE",
+    "DEJATEST_S3_ACCESS_KEY_ID",
+    "DEJATEST_S3_SECRET_ACCESS_KEY",
+    "DEJATEST_S3_SESSION_TOKEN",
+    "DEJATEST_REMOTE_SIGNING_KEY",
+];
+
+pub(crate) fn is_internal_control_env(raw: &[u8]) -> bool {
+    INTERNAL_CONTROL_ENV_VARS
+        .iter()
+        .any(|&v| v.as_bytes() == raw)
+        || raw.starts_with(b"DEJATEST_S3_")
+        || raw.starts_with(b"DEJATEST_REMOTE_")
+}
 
 /// Environment variables that commonly alter test execution or output.
 pub const DEFAULT_ENV_VARS: &[&str] = &[
@@ -59,6 +87,163 @@ impl CacheKey {
 impl fmt::Display for CacheKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.0)
+    }
+}
+
+/// Content-addressed portable cache key shared across machines with the same
+/// OS, architecture, optional remote tag, and repository inputs.
+///
+/// Distinct from [`CacheKey`] so local keys (which include host-specific binary
+/// paths and `mtime`) can never be mixed with remote object keys.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RemoteCacheKey(String);
+
+impl RemoteCacheKey {
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for RemoteCacheKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RemoteCacheKeyInput<'a> {
+    pub platform_os: &'a str,
+    pub platform_arch: &'a str,
+    pub remote_tag: Option<&'a str>,
+    pub tree_hash: &'a TreeHash,
+    pub rel_cwd: &'a Path,
+    pub command: &'a [OsString],
+    pub resolved_program: Option<&'a ProgramIdentity>,
+    pub env: Vec<(OsString, Option<OsString>)>,
+    pub env_patterns: &'a [String],
+    pub scopes: &'a [PathBuf],
+    pub external_scope_symlinks: &'a [(PathBuf, PathBuf)],
+    pub ignores: &'a [IgnoreRule],
+    pub extra_files_hash: Option<&'a str>,
+    pub program_content_hash: Option<&'a str>,
+}
+
+impl RemoteCacheKey {
+    /// Compute a portable remote cache key, or return `None` if the run relies
+    /// on host-specific `external_scope_symlinks` that cannot be safely shared
+    /// across machines.
+    #[must_use]
+    pub fn compute(mut input: RemoteCacheKeyInput<'_>) -> Option<Self> {
+        if !input.external_scope_symlinks.is_empty() {
+            return None;
+        }
+        input
+            .env
+            .sort_by(|a, b| a.0.as_encoded_bytes().cmp(b.0.as_encoded_bytes()));
+
+        let mut hasher = Sha256::new();
+        update_bytes(&mut hasher, REMOTE_KEY_VERSION);
+        update_bytes(&mut hasher, input.platform_os.as_bytes());
+        update_bytes(&mut hasher, input.platform_arch.as_bytes());
+        match input.remote_tag {
+            Some(tag) => {
+                hasher.update([1u8]);
+                update_bytes(&mut hasher, tag.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+        update_bytes(&mut hasher, input.tree_hash.as_str().as_bytes());
+        update_bytes(&mut hasher, input.rel_cwd.as_os_str().as_encoded_bytes());
+
+        update_len(&mut hasher, input.command.len());
+        for arg in input.command {
+            update_bytes(&mut hasher, arg.as_encoded_bytes());
+        }
+
+        // Portable program identity: preserve repo-relative invocation paths
+        // (including in-repo virtualenvs like `.venv/bin/python` whose canonical
+        // target is `/usr/bin/python3`) while stripping host-specific prefixes
+        // and external binary `mtime`.
+        match input.resolved_program {
+            Some(prog) if prog.canonical.is_relative() => {
+                hasher.update([1u8]); // In-repo executable
+                if prog.invocation.is_relative() {
+                    hasher.update([1u8]);
+                    update_bytes(&mut hasher, prog.invocation.as_os_str().as_encoded_bytes());
+                } else {
+                    hasher.update([0u8]);
+                }
+                update_bytes(&mut hasher, prog.canonical.as_os_str().as_encoded_bytes());
+            }
+            Some(prog) => {
+                hasher.update([2u8]); // External executable
+                if prog.invocation.is_relative() {
+                    hasher.update([1u8]);
+                    update_bytes(&mut hasher, prog.invocation.as_os_str().as_encoded_bytes());
+                } else {
+                    hasher.update([0u8]);
+                }
+                if let Some(name) = prog.canonical.file_name() {
+                    hasher.update([1u8]);
+                    update_bytes(&mut hasher, name.as_encoded_bytes());
+                } else {
+                    hasher.update([0u8]);
+                }
+            }
+            None => hasher.update([0u8]),
+        }
+
+        update_len(&mut hasher, input.env.len());
+        for (name, value) in &input.env {
+            update_bytes(&mut hasher, name.as_encoded_bytes());
+            match value {
+                Some(v) => {
+                    hasher.update([1u8]);
+                    update_bytes(&mut hasher, v.as_encoded_bytes());
+                }
+                None => hasher.update([0u8]),
+            }
+        }
+
+        update_len(&mut hasher, input.env_patterns.len());
+        for pattern in input.env_patterns {
+            update_bytes(&mut hasher, pattern.as_bytes());
+        }
+
+        update_len(&mut hasher, input.scopes.len());
+        for scope in input.scopes {
+            update_bytes(&mut hasher, scope.as_os_str().as_encoded_bytes());
+        }
+
+        update_len(&mut hasher, input.ignores.len());
+        for ig in input.ignores {
+            hasher.update([u8::from(ig.negated)]);
+            update_bytes(&mut hasher, ig.pattern.as_bytes());
+        }
+
+        match input.extra_files_hash {
+            Some(digest) => {
+                hasher.update([1u8]);
+                update_bytes(&mut hasher, digest.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        match input.program_content_hash {
+            Some(digest) => {
+                hasher.update([1u8]);
+                update_bytes(&mut hasher, digest.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        let digest = hasher.finalize();
+        let mut hex = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Some(Self(hex))
     }
 }
 
@@ -318,11 +503,7 @@ pub fn collect_env_from(
     if !pos_globs.is_empty() {
         for (name, val) in process_env {
             let raw = name.as_encoded_bytes();
-            if INTERNAL_CONTROL_ENV_VARS
-                .iter()
-                .any(|&v| v.as_bytes() == raw)
-                || is_excluded(raw)
-            {
+            if is_internal_control_env(raw) || is_excluded(raw) {
                 continue;
             }
             if pos_globs.iter().any(|pat| wildcard_match(pat, raw)) {
@@ -708,12 +889,21 @@ mod tests {
             (OsString::from("APP_TMP_KEY"), OsString::from("skip")),
             (OsString::from("UNRELATED"), OsString::from("x")),
             (OsString::from("DEJATEST_VERBOSE"), OsString::from("1")),
+            (
+                OsString::from("DEJATEST_S3_SECRET_ACCESS_KEY"),
+                OsString::from("top-secret"),
+            ),
+            (
+                OsString::from("DEJATEST_REMOTE_SIGNING_KEY"),
+                OsString::from("sig-secret"),
+            ),
         ];
         let specs = vec![
             "DATASETS_*".to_string(),
             "!DATASETS_LOCK".to_string(),
             "*_URL".to_string(),
             "APP_*_KEY".to_string(),
+            "*_KEY".to_string(),
             "!APP_TMP_*".to_string(),
             "!CI".to_string(),
             "*_VERBOSE".to_string(),
@@ -728,6 +918,8 @@ mod tests {
         };
         assert_eq!(lookup("DATASETS_DIR"), Some(Some(OsString::from("/data"))));
         assert_eq!(lookup("DATASETS_LOCK"), None);
+        assert_eq!(lookup("DEJATEST_S3_SECRET_ACCESS_KEY"), None);
+        assert_eq!(lookup("DEJATEST_REMOTE_SIGNING_KEY"), None);
         assert_eq!(lookup("DATASETS_*X"), Some(Some(OsString::from("star"))));
         assert_eq!(lookup("REDIS_URL"), Some(Some(OsString::from("redis://1"))));
         assert_eq!(lookup("APP_PROD_KEY"), Some(Some(OsString::from("k1"))));
@@ -736,6 +928,227 @@ mod tests {
         assert_eq!(lookup("EXACT_MISSING"), Some(None));
         assert_eq!(lookup("UNRELATED"), None);
         assert_eq!(lookup("DEJATEST_VERBOSE"), None);
+
+        assert_remote_key_portability_and_isolation(tree_hash, command, env);
+    }
+
+    fn assert_remote_key_portability_and_isolation(
+        tree_hash: &TreeHash,
+        command: &[OsString],
+        env: &[(OsString, Option<OsString>)],
+    ) {
+        let host_a = ProgramIdentity {
+            invocation: PathBuf::from("/Users/alice/.cargo/bin/mix"),
+            canonical: PathBuf::from("/opt/homebrew/bin/mix"),
+            external_stat: Some((1000, 1_700_000_000)),
+        };
+        let host_b = ProgramIdentity {
+            invocation: PathBuf::from("/home/runner/.asdf/shims/mix"),
+            canonical: PathBuf::from("/usr/local/bin/mix"),
+            external_stat: Some((2048, 1_900_000_000)),
+        };
+        let mk_base = || RemoteCacheKeyInput {
+            platform_os: "linux",
+            platform_arch: "x86_64",
+            remote_tag: None,
+            tree_hash,
+            rel_cwd: Path::new(""),
+            command,
+            resolved_program: Some(&host_a),
+            env: env.to_vec(),
+            env_patterns: &[],
+            scopes: &[],
+            external_scope_symlinks: &[],
+            ignores: &[],
+            extra_files_hash: None,
+            program_content_hash: None,
+        };
+
+        // Different host install paths / mtimes on same OS+arch share a remote key.
+        let k_a = RemoteCacheKey::compute(mk_base()).unwrap();
+        let k_b = RemoteCacheKey::compute(RemoteCacheKeyInput {
+            resolved_program: Some(&host_b),
+            ..mk_base()
+        })
+        .unwrap();
+        assert_eq!(k_a, k_b);
+
+        // Non-empty external scope symlinks opt out of remote caching (`None`).
+        let ext_links = [(PathBuf::from("/tmp/alias"), PathBuf::from("/tmp/base"))];
+        assert_eq!(
+            RemoteCacheKey::compute(RemoteCacheKeyInput {
+                external_scope_symlinks: &ext_links,
+                ..mk_base()
+            }),
+            None
+        );
+
+        // In-repo virtualenvs (`.venv-a` vs `.venv-b` vs system) must NOT collide.
+        let venv_a = ProgramIdentity {
+            invocation: PathBuf::from(".venv-a/bin/python"),
+            canonical: PathBuf::from("/usr/bin/python3.12"),
+            external_stat: None,
+        };
+        let venv_b = ProgramIdentity {
+            invocation: PathBuf::from(".venv-b/bin/python"),
+            canonical: PathBuf::from("/usr/bin/python3.12"),
+            external_stat: None,
+        };
+        let sys_py = ProgramIdentity {
+            invocation: PathBuf::from("/usr/bin/python"),
+            canonical: PathBuf::from("/usr/bin/python3.12"),
+            external_stat: None,
+        };
+        let key_venv_one = RemoteCacheKey::compute(RemoteCacheKeyInput {
+            resolved_program: Some(&venv_a),
+            ..mk_base()
+        })
+        .unwrap();
+        let key_venv_two = RemoteCacheKey::compute(RemoteCacheKeyInput {
+            resolved_program: Some(&venv_b),
+            ..mk_base()
+        })
+        .unwrap();
+        let key_system_py = RemoteCacheKey::compute(RemoteCacheKeyInput {
+            resolved_program: Some(&sys_py),
+            ..mk_base()
+        })
+        .unwrap();
+        assert_ne!(key_venv_one, key_venv_two);
+        assert_ne!(key_venv_one, key_system_py);
+
+        // Every remaining field in `RemoteCacheKeyInput` invalidates the remote key.
+        let other_tree = tree('f');
+        let other_cmd = os_vec(&["mix", "test", "--trace"]);
+        let env_patterns = ["APP_*".to_string()];
+        let scopes = [PathBuf::from("backend")];
+        let ignores = [IgnoreRule::exclude("docs/**")];
+        let in_repo = ProgramIdentity {
+            invocation: PathBuf::from("mix"),
+            canonical: PathBuf::from("mix"),
+            external_stat: None,
+        };
+        let busybox = ProgramIdentity {
+            invocation: PathBuf::from("/bin/sh"),
+            canonical: PathBuf::from("/bin/busybox"),
+            external_stat: None,
+        };
+        let dash = ProgramIdentity {
+            invocation: PathBuf::from("/bin/sh"),
+            canonical: PathBuf::from("/usr/bin/dash"),
+            external_stat: None,
+        };
+        assert_ne!(
+            RemoteCacheKey::compute(RemoteCacheKeyInput {
+                resolved_program: Some(&busybox),
+                ..mk_base()
+            })
+            .unwrap(),
+            RemoteCacheKey::compute(RemoteCacheKeyInput {
+                resolved_program: Some(&dash),
+                ..mk_base()
+            })
+            .unwrap()
+        );
+        for (label, input) in [
+            (
+                "os",
+                RemoteCacheKeyInput {
+                    platform_os: "macos",
+                    ..mk_base()
+                },
+            ),
+            (
+                "arch",
+                RemoteCacheKeyInput {
+                    platform_arch: "aarch64",
+                    ..mk_base()
+                },
+            ),
+            (
+                "tag",
+                RemoteCacheKeyInput {
+                    remote_tag: Some("ubuntu-24.04"),
+                    ..mk_base()
+                },
+            ),
+            (
+                "tree",
+                RemoteCacheKeyInput {
+                    tree_hash: &other_tree,
+                    ..mk_base()
+                },
+            ),
+            (
+                "cwd",
+                RemoteCacheKeyInput {
+                    rel_cwd: Path::new("sub/"),
+                    ..mk_base()
+                },
+            ),
+            (
+                "command",
+                RemoteCacheKeyInput {
+                    command: &other_cmd,
+                    ..mk_base()
+                },
+            ),
+            (
+                "in-repo vs external",
+                RemoteCacheKeyInput {
+                    resolved_program: Some(&in_repo),
+                    ..mk_base()
+                },
+            ),
+            (
+                "env",
+                RemoteCacheKeyInput {
+                    env: env_pairs(&[("MIX_ENV", Some("dev"))]),
+                    ..mk_base()
+                },
+            ),
+            (
+                "env_patterns",
+                RemoteCacheKeyInput {
+                    env_patterns: &env_patterns,
+                    ..mk_base()
+                },
+            ),
+            (
+                "scopes",
+                RemoteCacheKeyInput {
+                    scopes: &scopes,
+                    ..mk_base()
+                },
+            ),
+            (
+                "ignores",
+                RemoteCacheKeyInput {
+                    ignores: &ignores,
+                    ..mk_base()
+                },
+            ),
+            (
+                "extra_files_hash",
+                RemoteCacheKeyInput {
+                    extra_files_hash: Some("deadbeef"),
+                    ..mk_base()
+                },
+            ),
+            (
+                "program_content_hash",
+                RemoteCacheKeyInput {
+                    program_content_hash: Some("cafebabe"),
+                    ..mk_base()
+                },
+            ),
+        ] {
+            assert_ne!(
+                k_a,
+                RemoteCacheKey::compute(input).unwrap(),
+                "remote key must vary with: {label}"
+            );
+        }
     }
 
     #[cfg(unix)]

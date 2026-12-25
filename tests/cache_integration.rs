@@ -120,7 +120,12 @@ fn spawn_dejatest_with_env(cwd: &Path, args: &[&str], extra_env: &[(&str, &str)]
     }
     for (k, _) in std::env::vars_os() {
         let s = k.to_string_lossy();
-        if s.starts_with("DATASETS_") || s == "LOCAL_ONLY_VAR" || s == "DB_URL" {
+        if s.starts_with("DATASETS_")
+            || s.starts_with("DEJATEST_REMOTE_")
+            || s.starts_with("DEJATEST_S3_")
+            || s == "LOCAL_ONLY_VAR"
+            || s == "DB_URL"
+        {
             cmd.env_remove(k);
         }
     }
@@ -1507,6 +1512,29 @@ fn assert_local_config_dirty_and_verbose_context(wt: &Path, local_cfg: &Path) {
         mut_local_err
             .contains("dejatest: not cached (dirty tree: <git-common-dir>/dejatest/config.toml;"),
         "stderr={mut_local_err:?}"
+    );
+
+    // Remote secret env vars are stripped from child test processes.
+    let strip_out = run_dejatest_with_env(
+        wt,
+        &[
+            "--",
+            "sh",
+            "-c",
+            "printf '%s|%s|%s|%s' \"$DEJATEST_S3_ACCESS_KEY_ID\" \"$DEJATEST_S3_SECRET_ACCESS_KEY\" \"$DEJATEST_S3_SESSION_TOKEN\" \"$DEJATEST_REMOTE_SIGNING_KEY\"",
+        ],
+        &[
+            ("DEJATEST_S3_ACCESS_KEY_ID", "ak-secret"),
+            ("DEJATEST_S3_SECRET_ACCESS_KEY", "sk-secret"),
+            ("DEJATEST_S3_SESSION_TOKEN", "st-secret"),
+            ("DEJATEST_REMOTE_SIGNING_KEY", "sig-secret"),
+        ],
+    );
+    assert_eq!(strip_out.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&strip_out.stdout),
+        "|||",
+        "remote secret env vars must be stripped from child processes"
     );
 
     // Verbose mode prints safe env context (plain MIX_ENV, hashed custom var).
