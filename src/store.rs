@@ -15,11 +15,12 @@ use crate::history::{
 };
 use crate::key::CacheKey;
 use crate::runner::{DEFAULT_MAX_CAPTURE_BYTES, OutputLog, RunError};
+use crate::s3::MAX_REMOTE_FUTURE_SKEW_MS;
 
 const ENTRY_MAGIC: &[u8; 4] = b"DJT1";
 const HEADER_PREFIX_LEN: usize = 8; // 4-byte magic + 4-byte metadata length
 const MAX_META_BYTES: usize = 64 * 1024;
-const MAX_ENTRY_BYTES: u64 =
+pub(crate) const MAX_ENTRY_BYTES: u64 =
     (DEFAULT_MAX_CAPTURE_BYTES + MAX_META_BYTES + HEADER_PREFIX_LEN) as u64;
 const DEFAULT_MAX_ENTRIES: usize = 500;
 const DEFAULT_MAX_BYTES: u64 = 256 * 1024 * 1024;
@@ -191,6 +192,12 @@ pub struct CacheStore {
     max_bytes: u64,
 }
 
+pub(crate) enum CutoffState {
+    Absent,
+    Present(u64),
+    Unreadable,
+}
+
 impl CacheStore {
     #[must_use]
     pub fn for_common_dir(common_dir: &Path) -> Self {
@@ -231,12 +238,24 @@ impl CacheStore {
         self.root.join("last")
     }
 
+    fn invalidated_dir(&self) -> PathBuf {
+        self.root.join("invalidated")
+    }
+
     fn entry_path(&self, key: &CacheKey) -> PathBuf {
         self.entries_dir().join(format!("{}.bin", key.as_str()))
     }
 
     fn last_path(&self, id: &str) -> PathBuf {
         self.last_dir().join(format!("{id}.json"))
+    }
+
+    fn invalidated_path(&self, id: &str) -> PathBuf {
+        self.invalidated_dir().join(format!("{id}.mark"))
+    }
+
+    fn invalidated_cutoff_path(&self) -> PathBuf {
+        self.invalidated_dir().join("cutoff.txt")
     }
 
     /// Fixed 256-stripe lock path (`stripe-00.lock`..`stripe-ff.lock`) so lock
@@ -372,6 +391,276 @@ impl CacheStore {
         }
     }
 
+    /// Return `true` if `id` (a local key or `r-<remote_key>`) was invalidated
+    /// locally by a failed, dirty-tree, or truncated run and has not since
+    /// recorded a passing run.
+    #[must_use]
+    pub(crate) fn is_invalidated(&self, id: &str) -> bool {
+        self.invalidated_path(id).exists()
+    }
+
+    #[must_use]
+    pub(crate) fn invalidation_cutoff_state(&self) -> CutoffState {
+        match fs::read_to_string(self.invalidated_cutoff_path()) {
+            Ok(raw) => match raw.trim().parse::<u64>() {
+                Ok(ts) => CutoffState::Present(ts),
+                Err(_) => CutoffState::Unreadable,
+            },
+            Err(err) if err.kind() == io::ErrorKind::NotFound => CutoffState::Absent,
+            Err(_) => CutoffState::Unreadable,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn is_entry_blocked_by_cutoff(&self, meta: &EntryMeta) -> bool {
+        let created_ms = meta
+            .created_unix_ms
+            .unwrap_or_else(|| meta.created_unix_secs.saturating_mul(1_000));
+        match self.invalidation_cutoff_state() {
+            CutoffState::Absent => false,
+            CutoffState::Present(cutoff) => {
+                created_ms <= cutoff.saturating_add(MAX_REMOTE_FUTURE_SKEW_MS)
+            }
+            CutoffState::Unreadable => true,
+        }
+    }
+
+    /// Conservatively advance `invalidated/cutoff.txt` to `now` when a failure
+    /// cannot compute its pre-run remote key (e.g. a large ignored executable
+    /// modified or deleted itself before failing without credentials).
+    pub(crate) fn record_conservative_invalidation_cutoff(&self) -> io::Result<()> {
+        let locks_dir = self.locks_dir();
+        let inv_dir = self.invalidated_dir();
+        let tmp_dir = self.tmp_dir();
+        fs::create_dir_all(&locks_dir)?;
+        fs::create_dir_all(&inv_dir)?;
+        fs::create_dir_all(&tmp_dir)?;
+
+        let prune_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(locks_dir.join("prune.lock"))?;
+        prune_lock.lock()?;
+
+        self.advance_invalidation_cutoff(&tmp_dir, unix_now_ms())
+    }
+
+    /// Record bounded local invalidation markers for `ids` atomically under
+    /// `prune.lock`. If older markers must be evicted to respect `max_entries`,
+    /// their timestamp is persisted into `invalidated/cutoff.txt` before removal
+    /// so older remote entries can never resurrect after marker eviction.
+    pub(crate) fn mark_invalidated_many(&self, ids: &[&str]) -> io::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let locks_dir = self.locks_dir();
+        let inv_dir = self.invalidated_dir();
+        let tmp_dir = self.tmp_dir();
+        fs::create_dir_all(&locks_dir)?;
+        fs::create_dir_all(&inv_dir)?;
+        fs::create_dir_all(&tmp_dir)?;
+
+        let prune_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(locks_dir.join("prune.lock"))?;
+        prune_lock.lock()?;
+
+        let now_ms = unix_now_ms();
+        if self.max_entries == 0 {
+            self.advance_invalidation_cutoff(&tmp_dir, now_ms)?;
+            return Ok(());
+        }
+
+        let payload = now_ms.to_string();
+        for &id in ids {
+            let dest = self.invalidated_path(id);
+            let target_before_insert = if dest.exists() {
+                self.max_entries
+            } else {
+                self.max_entries.saturating_sub(1)
+            };
+            let (tmp_path, mut tmp_file) = create_unique_tmp_file_mode(&tmp_dir, false)
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            let mut guard = TempFileGuard::new(tmp_path.clone());
+            tmp_file.write_all(payload.as_bytes())?;
+            tmp_file.flush()?;
+            drop(tmp_file);
+            if self.prune_invalidated_dir(Some(&dest), target_before_insert, now_ms) {
+                fs::rename(&tmp_path, &dest)?;
+                guard.disarm();
+            } else {
+                self.advance_invalidation_cutoff(&tmp_dir, now_ms)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn clear_invalidated(&self, id: &str) {
+        let _ = fs::remove_file(self.invalidated_path(id));
+    }
+
+    /// Atomically verify that neither `key`, `remote_inv_id`, nor the persistent
+    /// eviction cutoff invalidates `entry`, and commit `entry` locally under
+    /// `prune.lock`. Returns `Ok(false)` when a concurrent invalidation won.
+    pub(crate) fn store_remote_write_through(
+        &self,
+        key: &CacheKey,
+        remote_inv_id: &str,
+        entry: &CacheEntry,
+        last_pass: LastPassWrite<'_>,
+    ) -> Result<bool, CacheError> {
+        let entries_dir = self.entries_dir();
+        let locks_dir = self.locks_dir();
+        let tmp_dir = self.tmp_dir();
+        fs::create_dir_all(&entries_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache entries directory",
+            source,
+        })?;
+        fs::create_dir_all(&locks_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache locks directory",
+            source,
+        })?;
+        fs::create_dir_all(&tmp_dir).map_err(|source| CacheError::Io {
+            context: "failed to create cache tmp directory",
+            source,
+        })?;
+
+        let encoded = entry.encode().map_err(|source| CacheError::Io {
+            context: "failed to encode cache entry",
+            source,
+        })?;
+        let (tmp_path, mut tmp_file) = create_unique_tmp_file_mode(&tmp_dir, false)?;
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+        tmp_file
+            .write_all(&encoded)
+            .map_err(|source| CacheError::Io {
+                context: "failed to write temporary cache entry",
+                source,
+            })?;
+        tmp_file.flush().map_err(|source| CacheError::Io {
+            context: "failed to flush temporary cache entry",
+            source,
+        })?;
+        drop(tmp_file);
+
+        let prune_lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(locks_dir.join("prune.lock"))
+            .map_err(|source| CacheError::Io {
+                context: "failed to open cache prune lock",
+                source,
+            })?;
+        prune_lock.lock().map_err(|source| CacheError::Io {
+            context: "failed to acquire cache prune lock",
+            source,
+        })?;
+
+        if self.is_invalidated(key.as_str())
+            || self.is_invalidated(remote_inv_id)
+            || self.is_entry_blocked_by_cutoff(&entry.meta)
+        {
+            return Ok(false);
+        }
+
+        let dest = self.entry_path(key);
+        fs::rename(&tmp_path, &dest).map_err(|source| CacheError::Io {
+            context: "failed to commit cache entry",
+            source,
+        })?;
+        guard.disarm();
+
+        let _ = self.prune_unlocked(&dest, Some(last_pass));
+        Ok(true)
+    }
+
+    fn advance_invalidation_cutoff(&self, tmp_dir: &Path, candidate_ms: u64) -> io::Result<()> {
+        let current = match self.invalidation_cutoff_state() {
+            CutoffState::Absent => 0,
+            CutoffState::Present(ts) => ts,
+            CutoffState::Unreadable => {
+                return Err(io::Error::other(
+                    "existing invalidation cutoff file is unreadable",
+                ));
+            }
+        };
+        let next = current.max(candidate_ms);
+        if next == current && self.invalidated_cutoff_path().exists() {
+            return Ok(());
+        }
+        let (tmp_path, mut tmp_file) = create_unique_tmp_file_mode(tmp_dir, false)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+        let mut guard = TempFileGuard::new(tmp_path.clone());
+        tmp_file.write_all(next.to_string().as_bytes())?;
+        tmp_file.flush()?;
+        drop(tmp_file);
+        fs::rename(&tmp_path, self.invalidated_cutoff_path())?;
+        guard.disarm();
+        Ok(())
+    }
+
+    fn prune_invalidated_dir(
+        &self,
+        keep_path: Option<&Path>,
+        max_allowed: usize,
+        fallback_ms: u64,
+    ) -> bool {
+        let inv_dir = self.invalidated_dir();
+        let Ok(entries) = fs::read_dir(&inv_dir) else {
+            return true;
+        };
+        let mut items: Vec<(PathBuf, SystemTime)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("mark") {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else { continue };
+            items.push((path, meta.modified().unwrap_or(UNIX_EPOCH)));
+        }
+        if items.len() <= max_allowed {
+            return true;
+        }
+        items.sort_by_key(|(_, mtime)| *mtime);
+        let tmp_dir = self.tmp_dir();
+        let mut remaining = items.len();
+        for (path, observed_mtime) in items {
+            if remaining <= max_allowed {
+                break;
+            }
+            if keep_path.is_some_and(|keep| keep == path) {
+                continue;
+            }
+            if let Ok(cur_meta) = fs::metadata(&path)
+                && cur_meta.modified().unwrap_or(UNIX_EPOCH) > observed_mtime
+            {
+                continue;
+            }
+            let mark_ms = fs::read_to_string(&path)
+                .ok()
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(fallback_ms);
+            if self.advance_invalidation_cutoff(&tmp_dir, mark_ms).is_err() {
+                break;
+            }
+            match fs::remove_file(&path) {
+                Ok(()) => remaining = remaining.saturating_sub(1),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    remaining = remaining.saturating_sub(1);
+                }
+                Err(_) => {}
+            }
+        }
+        remaining <= max_allowed
+    }
+
     pub fn store(&self, key: &CacheKey, entry: &CacheEntry) -> Result<(), CacheError> {
         self.store_inner(key, entry, None)
     }
@@ -427,6 +716,7 @@ impl CacheStore {
             source,
         })?;
         guard.disarm();
+        self.clear_invalidated(key.as_str());
 
         let _ = self.prune(&dest, last_pass);
         Ok(())
@@ -495,6 +785,14 @@ impl CacheStore {
         // stays within `max_entries`.
         prune_lock.lock()?;
 
+        self.prune_unlocked(keep_path, last_pass)
+    }
+
+    fn prune_unlocked(
+        &self,
+        keep_path: &Path,
+        last_pass: Option<LastPassWrite<'_>>,
+    ) -> io::Result<()> {
         self.sweep_stale_tmp_files();
         if let Some(lp) = last_pass {
             if self.max_entries > 0 {
@@ -505,15 +803,21 @@ impl CacheStore {
                     self.max_entries.saturating_sub(1)
                 };
                 if let Ok(mut tmp_guard) = self.write_last_pass_tmp(&lp)
-                    && self.prune_last_dir(Some(&last_dest), target_before_insert)
+                    && prune_dir_by_ext(
+                        &self.last_dir(),
+                        "json",
+                        Some(&last_dest),
+                        target_before_insert,
+                    )
                     && fs::rename(&tmp_guard.path, &last_dest).is_ok()
                 {
                     tmp_guard.disarm();
                 }
             }
         } else {
-            let _ = self.prune_last_dir(None, self.max_entries);
+            let _ = prune_dir_by_ext(&self.last_dir(), "json", None, self.max_entries);
         }
+        let _ = self.prune_invalidated_dir(None, self.max_entries, unix_now_ms());
 
         let mut items: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
         let mut total_bytes: u64 = 0;
@@ -565,47 +869,6 @@ impl CacheStore {
         Ok(())
     }
 
-    fn prune_last_dir(&self, keep_last_path: Option<&Path>, max_allowed: usize) -> bool {
-        let Ok(entries) = fs::read_dir(self.last_dir()) else {
-            return false;
-        };
-        let mut items: Vec<(PathBuf, SystemTime)> = Vec::new();
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("json") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata() else { continue };
-            items.push((path, meta.modified().unwrap_or(UNIX_EPOCH)));
-        }
-        if items.len() <= max_allowed {
-            return true;
-        }
-        items.sort_by_key(|(_, mtime)| *mtime);
-        let mut remaining = items.len();
-        for (path, observed_mtime) in items {
-            if remaining <= max_allowed {
-                break;
-            }
-            if keep_last_path.is_some_and(|keep| keep == path) {
-                continue;
-            }
-            if let Ok(cur_meta) = fs::metadata(&path)
-                && cur_meta.modified().unwrap_or(UNIX_EPOCH) > observed_mtime
-            {
-                continue;
-            }
-            match fs::remove_file(&path) {
-                Ok(()) => remaining = remaining.saturating_sub(1),
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    remaining = remaining.saturating_sub(1);
-                }
-                Err(_) => {}
-            }
-        }
-        remaining <= max_allowed
-    }
-
     fn sweep_stale_tmp_files(&self) {
         let Ok(entries) = fs::read_dir(self.tmp_dir()) else {
             return;
@@ -622,6 +885,47 @@ impl CacheStore {
             }
         }
     }
+}
+
+fn prune_dir_by_ext(dir: &Path, ext: &str, keep_path: Option<&Path>, max_allowed: usize) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut items: Vec<(PathBuf, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some(ext) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else { continue };
+        items.push((path, meta.modified().unwrap_or(UNIX_EPOCH)));
+    }
+    if items.len() <= max_allowed {
+        return true;
+    }
+    items.sort_by_key(|(_, mtime)| *mtime);
+    let mut remaining = items.len();
+    for (path, observed_mtime) in items {
+        if remaining <= max_allowed {
+            break;
+        }
+        if keep_path.is_some_and(|keep| keep == path) {
+            continue;
+        }
+        if let Ok(cur_meta) = fs::metadata(&path)
+            && cur_meta.modified().unwrap_or(UNIX_EPOCH) > observed_mtime
+        {
+            continue;
+        }
+        match fs::remove_file(&path) {
+            Ok(()) => remaining = remaining.saturating_sub(1),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                remaining = remaining.saturating_sub(1);
+            }
+            Err(_) => {}
+        }
+    }
+    remaining <= max_allowed
 }
 
 pub(crate) fn is_entry_expired(
@@ -732,6 +1036,7 @@ mod tests {
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
+            remote_tag: None,
         })
     }
 
@@ -870,6 +1175,7 @@ mod tests {
             extra_files_hash: None,
             program_identity_hash: "3333".into(),
             program_content_hash: None,
+            remote_tag: None,
         };
         store
             .store_with_last_pass(
@@ -932,5 +1238,124 @@ mod tests {
             "last-pass dir must respect max_entries=2, found {last_count}"
         );
         assert_eq!(store.load_last_passes("id-c").len(), 1);
+    }
+
+    #[test]
+    fn invalidation_cutoff_persists_when_markers_are_evicted() {
+        let dir = std::env::temp_dir().join(format!(
+            "dejatest-cutoff-test-{}",
+            next_tmp_seq() ^ u64::from(std::process::id())
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let store = CacheStore::with_limits(dir.clone(), 2, 10 * 1024 * 1024);
+
+        let tree = TreeHash::parse("3fa2c91abcdef0123456789abcdef01234567890").unwrap();
+        let mut old_entry = CacheEntry::from_run(
+            &tree,
+            0,
+            Duration::from_millis(10),
+            OutputLog::with_max_bytes(1024),
+        );
+        // Ensure old_entry predates the upcoming invalidation marker.
+        old_entry.meta.created_unix_ms = Some(unix_now_ms().saturating_sub(5_000));
+        old_entry.meta.created_unix_secs = old_entry.meta.created_unix_ms.unwrap() / 1_000;
+
+        let k_a = make_key('a');
+        store
+            .mark_invalidated_many(&[k_a.as_str(), "r-key-a"])
+            .unwrap();
+        // Evict key A's markers by inserting 3 unrelated markers into a max_entries=2 store.
+        std::thread::sleep(Duration::from_millis(20));
+        store.mark_invalidated_many(&["other-1"]).unwrap();
+        store.mark_invalidated_many(&["other-2"]).unwrap();
+        store.mark_invalidated_many(&["other-3"]).unwrap();
+
+        let mark_count = fs::read_dir(store.invalidated_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("mark"))
+            .count();
+        assert!(mark_count <= 2, "markers must stay bounded: {mark_count}");
+        let CutoffState::Present(cutoff_ms) = store.invalidation_cutoff_state() else {
+            panic!("expected persisted cutoff timestamp after eviction");
+        };
+
+        let lp_rec = LastPassRecord {
+            tree_hash: tree.as_str().to_string(),
+            env_salt: "00112233".into(),
+            env_hashes: BTreeMap::new(),
+            env_hashes_omitted: false,
+            raw_env_digest: "aa".into(),
+            env_patterns_digest: "bb".into(),
+            scopes_digest: "cc".into(),
+            ignores_digest: "dd".into(),
+            extra_files_hash: None,
+            program_identity_hash: "ee".into(),
+            program_content_hash: None,
+            remote_tag: None,
+        };
+        let lp = LastPassWrite {
+            id: "lp-a",
+            record: &lp_rec,
+            env_snapshot: &[],
+        };
+
+        // Older remote entry must be rejected by the persisted cutoff even after marker eviction.
+        assert!(
+            !store
+                .store_remote_write_through(&k_a, "r-key-a", &old_entry, lp)
+                .unwrap()
+        );
+
+        // Remote entry with clock skewed ahead by 30s (within allowed 5m skew) is ALSO rejected.
+        let mut skewed_entry = old_entry.clone();
+        let skewed_ts = cutoff_ms + 30_000;
+        skewed_entry.meta.created_unix_ms = Some(skewed_ts);
+        skewed_entry.meta.created_unix_secs = skewed_ts / 1_000;
+        let lp_skew = LastPassWrite {
+            id: "lp-a",
+            record: &lp_rec,
+            env_snapshot: &[],
+        };
+        assert!(
+            !store
+                .store_remote_write_through(&k_a, "r-key-a", &skewed_entry, lp_skew)
+                .unwrap()
+        );
+
+        // Newer remote entry created AFTER cutoff + skew window must be accepted.
+        let mut new_entry = old_entry.clone();
+        let after_skew_ts = cutoff_ms + MAX_REMOTE_FUTURE_SKEW_MS + 1_000;
+        new_entry.meta.created_unix_ms = Some(after_skew_ts);
+        new_entry.meta.created_unix_secs = after_skew_ts / 1_000;
+        let lp2 = LastPassWrite {
+            id: "lp-a",
+            record: &lp_rec,
+            env_snapshot: &[],
+        };
+        assert!(
+            store
+                .store_remote_write_through(&k_a, "r-key-a", &new_entry, lp2)
+                .unwrap()
+        );
+
+        // Unreadable cutoff file fails closed for remote hits.
+        fs::write(store.invalidated_cutoff_path(), b"corrupt").unwrap();
+        assert!(matches!(
+            store.invalidation_cutoff_state(),
+            CutoffState::Unreadable
+        ));
+        let lp3 = LastPassWrite {
+            id: "lp-a",
+            record: &lp_rec,
+            env_snapshot: &[],
+        };
+        assert!(
+            !store
+                .store_remote_write_through(&k_a, "r-key-a", &new_entry, lp3)
+                .unwrap()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

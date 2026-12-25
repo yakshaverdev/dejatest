@@ -40,6 +40,8 @@ pub(crate) struct LastPassRecord {
     pub(crate) extra_files_hash: Option<String>,
     pub(crate) program_identity_hash: String,
     pub(crate) program_content_hash: Option<String>,
+    #[serde(default)]
+    pub(crate) remote_tag: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -85,7 +87,8 @@ pub(crate) fn merge_and_encode_history(
             && existing.env_patterns_digest == record.env_patterns_digest
             && existing.extra_files_hash == record.extra_files_hash
             && existing.program_identity_hash == record.program_identity_hash
-            && existing.program_content_hash == record.program_content_hash;
+            && existing.program_content_hash == record.program_content_hash
+            && existing.remote_tag == record.remote_tag;
         if same_non_env {
             let (_, cur_under_existing_salt) = hash_env_with_salt(env_snapshot, &existing.env_salt);
             if cur_under_existing_salt == existing.raw_env_digest {
@@ -171,10 +174,12 @@ pub(crate) fn build_last_pass_record(snapshot: &RunSnapshot, salt: &str) -> Last
             p.invocation.as_os_str().as_encoded_bytes(),
         );
         update_hash_bytes(&mut prog_hasher, p.canonical.as_os_str().as_encoded_bytes());
-        if let Some((size, mtime)) = p.external_stat {
+        if let Some(stat) = p.external_stat {
             prog_hasher.update([1u8]);
-            prog_hasher.update(size.to_le_bytes());
-            prog_hasher.update(mtime.to_le_bytes());
+            prog_hasher.update(stat.len.to_le_bytes());
+            prog_hasher.update(stat.mtime_nanos.to_le_bytes());
+            prog_hasher.update(stat.ctime_nanos.to_le_bytes());
+            prog_hasher.update(stat.ino.to_le_bytes());
         } else {
             prog_hasher.update([0u8]);
         }
@@ -194,6 +199,7 @@ pub(crate) fn build_last_pass_record(snapshot: &RunSnapshot, salt: &str) -> Last
         extra_files_hash: snapshot.extra_files_hash.clone(),
         program_identity_hash: digest_to_hex(prog_hasher.finalize().as_slice()),
         program_content_hash: snapshot.program_content_hash.clone(),
+        remote_tag: snapshot.remote_tag.clone(),
     }
 }
 
@@ -287,6 +293,9 @@ fn diff_distance_score(prev: &LastPassRecord, cur: &LastPassRecord) -> (u32, usi
     if prev.program_identity_hash != cur.program_identity_hash || content_changed {
         score += 1;
     }
+    if prev.remote_tag != cur.remote_tag {
+        score += 2;
+    }
     (score, changed_env_count)
 }
 
@@ -368,6 +377,9 @@ pub(crate) fn describe_miss_reason(
     };
     if prev.program_identity_hash != cur.program_identity_hash || content_changed {
         reasons.push("executable changed".to_string());
+    }
+    if prev.remote_tag != cur.remote_tag {
+        reasons.push("remote tag changed".to_string());
     }
 
     if reasons.is_empty() {

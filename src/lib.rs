@@ -7,5 +7,6 @@ pub mod history;
 pub mod key;
 pub mod remote;
 pub mod runner;
+pub mod s3;
 pub mod stats;
 pub mod store;

@@ -32,7 +32,7 @@ const MAX_COMMAND_TOKEN_BYTES: usize = 1024;
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_EXTRA_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOTAL_EXTRA_FILE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_PROGRAM_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const MAX_PROGRAM_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_AGE_LIMIT_SECS: u64 = 3_650 * 86_400; // 10 years
 
 /// Normalized `ignore` entry from `.dejatest.toml` or local `config.toml`.

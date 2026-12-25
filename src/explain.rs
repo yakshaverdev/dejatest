@@ -8,11 +8,13 @@ use std::time::Duration;
 
 use crate::cache::{
     DISABLE_ENV_VAR, FRESH_ENV_VAR, RunSnapshot, SnapshotPrep, env_flag_enabled,
-    prepare_run_snapshot,
+    prepare_run_snapshot, remote_invalidated_id,
 };
 use crate::config::{CONFIG_FILE_NAME, ConfigDigests, LOCAL_CONFIG_DISPLAY_LABEL};
 use crate::git::{GitRepo, sanitize_terminal_text};
 use crate::history::describe_miss_reason;
+use crate::key::RemoteCacheKey;
+use crate::remote::{RemoteResolution, ResolvedRemoteConfig};
 use crate::runner::ACTIVE_ENV_VAR;
 use crate::store::{CacheStore, EntryMeta, LoadOutcome, sha256_hex, unix_now_secs};
 
@@ -65,7 +67,7 @@ pub fn explain_command_to_exit_code(
             return write_stdout_line(&format!("Status:     uncached ({err})\n"));
         }
     };
-    let prep = match prepare_run_snapshot(&repo, command, cwd, raw_scopes, true) {
+    let prep = match prepare_run_snapshot(&repo, command, cwd, raw_scopes, true, true) {
         Ok(p) => p,
         Err(err) => {
             let _ = writeln!(io::stderr(), "dejatest: {}", sanitize_terminal_text(&err));
@@ -226,11 +228,101 @@ fn render_explain_report(
         let _ = writeln!(out, "Max age:    {}", format_duration(max_age));
     }
     write_config_files(&mut out, &snapshot.config_digests);
+    let invalidated_locally = store.is_invalidated(snapshot.key.as_str())
+        || snapshot
+            .remote_key
+            .as_ref()
+            .is_some_and(|rk| store.is_invalidated(&remote_invalidated_id(rk)));
+    write_remote_summary(&mut out, snapshot, invalidated_locally);
     if !snapshot.missing_files.is_empty() {
         let warning = format_path_list_warning("missing files", &snapshot.missing_files);
         let _ = writeln!(out, "Warnings:   {warning}");
     }
     out
+}
+
+fn write_remote_summary(out: &mut String, snapshot: &RunSnapshot, invalidated_locally: bool) {
+    if snapshot.effective.is_remote_disabled() {
+        let _ = writeln!(
+            out,
+            "Remote:     disabled by rule ({})",
+            snapshot.effective.remote_disabled_by.join("; ")
+        );
+        return;
+    }
+    match &snapshot.remote {
+        RemoteResolution::NotConfigured => {}
+        RemoteResolution::InvalidEnv(msg) => {
+            let _ = writeln!(out, "Remote:     skipped ({})", sanitize_terminal_text(msg));
+        }
+        RemoteResolution::MissingCredentials(cfg) => {
+            let line = format_remote_target_line(
+                cfg,
+                snapshot.remote_key.as_ref(),
+                snapshot.remote_skip_reason.as_deref(),
+                "no credentials; local-only",
+                false,
+                invalidated_locally,
+            );
+            let _ = writeln!(out, "Remote:     {line}");
+        }
+        RemoteResolution::IncompleteCredentials { config, detail } => {
+            let line = format_remote_target_line(
+                config,
+                snapshot.remote_key.as_ref(),
+                snapshot.remote_skip_reason.as_deref(),
+                detail,
+                false,
+                invalidated_locally,
+            );
+            let _ = writeln!(out, "Remote:     {line}");
+        }
+        RemoteResolution::Ready {
+            config,
+            credentials,
+        } => {
+            let line = format_remote_target_line(
+                config,
+                snapshot.remote_key.as_ref(),
+                snapshot.remote_skip_reason.as_deref(),
+                config.mode.as_str(),
+                credentials.signing_key.is_some(),
+                invalidated_locally,
+            );
+            let _ = writeln!(out, "Remote:     {line}");
+        }
+    }
+}
+
+fn format_remote_target_line(
+    cfg: &ResolvedRemoteConfig,
+    remote_key: Option<&RemoteCacheKey>,
+    skip_reason: Option<&str>,
+    status: &str,
+    signed: bool,
+    invalidated_locally: bool,
+) -> String {
+    let mut details: Vec<String> = vec![status.to_string()];
+    if signed {
+        details.push("signed".to_string());
+    }
+    if invalidated_locally {
+        details.push("invalidated locally".to_string());
+    }
+    if let Some(key) = remote_key {
+        details.push(format!("key {}", &key.as_str()[..12]));
+        details.push(format!("{}-{}", env::consts::OS, env::consts::ARCH));
+        if let Some(tag) = &cfg.tag {
+            details.push(format!("tag {}", sanitize_terminal_text(tag)));
+        }
+    } else if let Some(reason) = skip_reason {
+        details.push(format!("skipped: {}", sanitize_terminal_text(reason)));
+    }
+    format!(
+        "{} ({})",
+        sanitize_terminal_text(&cfg.display_url()),
+        details.join(", ")
+    )
 }
 
 #[must_use]
@@ -239,12 +331,29 @@ pub fn format_cache_header(
     now_unix_secs: u64,
     verbose_context: Option<&str>,
 ) -> String {
+    format_cache_header_with_source(meta, now_unix_secs, verbose_context, false)
+}
+
+#[must_use]
+pub fn format_cache_header_with_source(
+    meta: &EntryMeta,
+    now_unix_secs: u64,
+    verbose_context: Option<&str>,
+    from_remote: bool,
+) -> String {
     let short_tree: String = meta.tree_hash.chars().take(7).collect();
     let age = format_age(now_unix_secs.saturating_sub(meta.created_unix_secs));
     let dur = format_duration(Duration::from_millis(meta.duration_ms));
+    let source_prefix = if from_remote { "remote, " } else { "" };
     match verbose_context {
-        Some(ctx) => format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0; {ctx})"),
-        None => format!("dejatest: cached (tree {short_tree}, {age}, {dur}, exit 0)"),
+        Some(ctx) => {
+            format!(
+                "dejatest: cached ({source_prefix}tree {short_tree}, {age}, {dur}, exit 0; {ctx})"
+            )
+        }
+        None => {
+            format!("dejatest: cached ({source_prefix}tree {short_tree}, {age}, {dur}, exit 0)")
+        }
     }
 }
 

@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::config::IgnoreRule;
 use crate::git::TreeHash;
 
-const KEY_VERSION: &[u8] = b"dejatest-key-v6";
+const KEY_VERSION: &[u8] = b"dejatest-key-v7";
 const REMOTE_KEY_VERSION: &[u8] = b"dejatest-remote-v1";
 
 pub(crate) const INTERNAL_CONTROL_ENV_VARS: &[&str] = &[
@@ -247,22 +247,32 @@ impl RemoteCacheKey {
     }
 }
 
+/// Lightweight O(1) filesystem stat identity for local executable change
+/// detection (size, mtime, plus inode and ctime on Unix so `touch -r` or
+/// same-size replacements still invalidate).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStatIdentity {
+    pub len: u64,
+    pub mtime_nanos: i128,
+    pub ctime_nanos: i128,
+    pub ino: u64,
+}
+
 /// Identifies a resolved executable without erasing symlink identity.
 ///
 /// `invocation` preserves the symlink's own directory/name (needed for Python
 /// virtualenvs and mise shims), while `canonical` captures the resolved target
 /// so symlinked version upgrades (e.g. Homebrew) still invalidate the key.
-/// For executables outside the git worktree, `external_stat` records
-/// `(byte_len, mtime_nanos_since_epoch)` of the resolved target so in-place
-/// binary updates (`apt upgrade`, `brew upgrade`) invalidate cached runs
-/// without breaking cross-worktree sharing for in-repo scripts. Note that
-/// version-manager proxy binaries (such as `rustup` or `mise`) only reflect
-/// changes to the proxy binary itself.
+/// For executables outside the git worktree (and large gitignored in-repo
+/// executables), `external_stat` records [`FileStatIdentity`] so in-place
+/// binary updates (`apt upgrade`, `brew upgrade`, `touch -r` replacements)
+/// invalidate cached runs without breaking cross-worktree sharing for tracked
+/// or small gitignored scripts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgramIdentity {
     pub invocation: PathBuf,
     pub canonical: PathBuf,
-    pub external_stat: Option<(u64, i128)>,
+    pub external_stat: Option<FileStatIdentity>,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +288,7 @@ pub struct CacheKeyInput<'a> {
     pub ignores: &'a [IgnoreRule],
     pub extra_files_hash: Option<&'a str>,
     pub program_content_hash: Option<&'a str>,
+    pub remote_tag: Option<&'a str>,
 }
 
 impl CacheKey {
@@ -303,10 +314,12 @@ impl CacheKey {
                 update_bytes(&mut hasher, prog.invocation.as_os_str().as_encoded_bytes());
                 update_bytes(&mut hasher, prog.canonical.as_os_str().as_encoded_bytes());
                 match prog.external_stat {
-                    Some((size, mtime_nanos)) => {
+                    Some(stat) => {
                         hasher.update([1u8]);
-                        hasher.update(size.to_le_bytes());
-                        hasher.update(mtime_nanos.to_le_bytes());
+                        hasher.update(stat.len.to_le_bytes());
+                        hasher.update(stat.mtime_nanos.to_le_bytes());
+                        hasher.update(stat.ctime_nanos.to_le_bytes());
+                        hasher.update(stat.ino.to_le_bytes());
                     }
                     None => hasher.update([0u8]),
                 }
@@ -360,6 +373,14 @@ impl CacheKey {
             Some(digest) => {
                 hasher.update([1u8]);
                 update_bytes(&mut hasher, digest.as_bytes());
+            }
+            None => hasher.update([0u8]),
+        }
+
+        match input.remote_tag {
+            Some(tag) => {
+                hasher.update([1u8]);
+                update_bytes(&mut hasher, tag.as_bytes());
             }
             None => hasher.update([0u8]),
         }
@@ -570,9 +591,7 @@ pub fn resolve_program_with_path(
     let canonical_abs = std::fs::canonicalize(&raw).unwrap_or_else(|_| raw.clone());
     let canonical = normalize_against_worktree(canonical_abs.clone(), &canonical_wt);
     let external_stat = if canonical.is_absolute() {
-        std::fs::metadata(&canonical_abs)
-            .ok()
-            .and_then(|meta| Some((meta.len(), system_time_nanos(meta.modified().ok()?))))
+        stat_file_identity(&canonical_abs)
     } else {
         None
     };
@@ -580,6 +599,27 @@ pub fn resolve_program_with_path(
         invocation,
         canonical,
         external_stat,
+    })
+}
+
+pub(crate) fn stat_file_identity(path: &Path) -> Option<FileStatIdentity> {
+    let meta = std::fs::metadata(path).ok()?;
+    let mtime_nanos = system_time_nanos(meta.modified().ok()?);
+    #[cfg(unix)]
+    let (ctime_nanos, ino) = {
+        use std::os::unix::fs::MetadataExt;
+        let ctime_nanos = i128::from(meta.ctime())
+            .saturating_mul(1_000_000_000)
+            .saturating_add(i128::from(meta.ctime_nsec()));
+        (ctime_nanos, meta.ino())
+    };
+    #[cfg(not(unix))]
+    let (ctime_nanos, ino) = (0i128, 0u64);
+    Some(FileStatIdentity {
+        len: meta.len(),
+        mtime_nanos,
+        ctime_nanos,
+        ino,
     })
 }
 
@@ -689,7 +729,17 @@ mod tests {
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
+            remote_tag: None,
         })
+    }
+
+    fn stat(len: u64, mtime_nanos: i128) -> FileStatIdentity {
+        FileStatIdentity {
+            len,
+            mtime_nanos,
+            ctime_nanos: mtime_nanos,
+            ino: 42,
+        }
     }
 
     #[test]
@@ -701,7 +751,7 @@ mod tests {
         let prog = ProgramIdentity {
             invocation: PathBuf::from("/usr/bin/mix"),
             canonical: PathBuf::from("/usr/bin/mix"),
-            external_stat: Some((1024, 1_700_000_000_000_000_000)),
+            external_stat: Some(stat(1024, 1_700_000_000_000_000_000)),
         };
 
         let base = make_key(&t_a, "", &cmd, Some(&prog), env.clone());
@@ -729,12 +779,12 @@ mod tests {
         let in_place_size_upgrade = ProgramIdentity {
             invocation: PathBuf::from("/usr/bin/mix"),
             canonical: PathBuf::from("/usr/bin/mix"),
-            external_stat: Some((2048, 1_700_000_000_000_000_000)),
+            external_stat: Some(stat(2048, 1_700_000_000_000_000_000)),
         };
         let in_place_mtime_upgrade = ProgramIdentity {
             invocation: PathBuf::from("/usr/bin/mix"),
             canonical: PathBuf::from("/usr/bin/mix"),
-            external_stat: Some((1024, 1_700_000_000_000_000_001)),
+            external_stat: Some(stat(1024, 1_700_000_000_000_000_001)),
         };
         let empty_ci = env_pairs(&[("MIX_ENV", Some("test")), ("CI", Some(""))]);
 
@@ -824,8 +874,16 @@ mod tests {
             ignores: &[],
             extra_files_hash: None,
             program_content_hash: None,
+            remote_tag: None,
         };
         let cases = [
+            (
+                "remote tag",
+                CacheKeyInput {
+                    remote_tag: Some("rust-1.89"),
+                    ..mk()
+                },
+            ),
             (
                 "env patterns",
                 CacheKeyInput {
@@ -940,12 +998,22 @@ mod tests {
         let host_a = ProgramIdentity {
             invocation: PathBuf::from("/Users/alice/.cargo/bin/mix"),
             canonical: PathBuf::from("/opt/homebrew/bin/mix"),
-            external_stat: Some((1000, 1_700_000_000)),
+            external_stat: Some(FileStatIdentity {
+                len: 1000,
+                mtime_nanos: 1_700_000_000,
+                ctime_nanos: 1_700_000_000,
+                ino: 1,
+            }),
         };
         let host_b = ProgramIdentity {
             invocation: PathBuf::from("/home/runner/.asdf/shims/mix"),
             canonical: PathBuf::from("/usr/local/bin/mix"),
-            external_stat: Some((2048, 1_900_000_000)),
+            external_stat: Some(FileStatIdentity {
+                len: 2048,
+                mtime_nanos: 1_900_000_000,
+                ctime_nanos: 1_900_000_000,
+                ino: 2,
+            }),
         };
         let mk_base = || RemoteCacheKeyInput {
             platform_os: "linux",

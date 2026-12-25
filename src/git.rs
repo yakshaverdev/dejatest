@@ -459,6 +459,40 @@ impl GitRepo {
         Ok(())
     }
 
+    /// Return `true` when `rel` is gitignored or under `.git/` (and therefore
+    /// omitted from `tree_hash`).
+    ///
+    /// Fails safe (`true`) if `git check-ignore` cannot be executed so an ignored
+    /// in-repo executable is never assumed to be covered by `tree_hash`.
+    #[must_use]
+    pub(crate) fn is_path_ignored(&self, rel: &Path) -> bool {
+        if rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::Normal(name) if name == ".git"))
+        {
+            return true;
+        }
+        let mut cmd = git_command();
+        for var in GIT_REPO_ENV_VARS.iter().chain(GIT_PATHSPEC_ENV_VARS) {
+            cmd.env_remove(var);
+        }
+        let status = cmd
+            .args(["check-ignore", "-q", "--"])
+            .arg(rel)
+            .current_dir(&self.work_tree)
+            .env("LC_ALL", "C")
+            .env("GIT_DIR", &self.git_dir)
+            .env("GIT_WORK_TREE", &self.work_tree)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match status {
+            Ok(s) => s.code() != Some(1),
+            Err(_) => true,
+        }
+    }
+
     /// Return up to `limit` paths that differ between two tree hashes, plus the
     /// count of any additional differing paths beyond `limit`.
     ///
